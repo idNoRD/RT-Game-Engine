@@ -111,6 +111,7 @@ Performance degrades sub-linearly relative to triangle count, indicating effecti
 - No Volumetrics (e.g. fog)
 - Models are rendered in full detail; no LOD
 - Reflections use Skybox; no World-Space or SSR
+- Compute-based ray tracing only (no hardware RT such as MetalRT/DXR)
 
 ## Attribution
 This project started from the [Learn WGPU](https://sotrh.github.io/learn-wgpu/) tutorial (MIT licensed) as a starting point for wgpu setup and basic rendering. Credit to the Learn WGPU authors.
