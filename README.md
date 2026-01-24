@@ -1,7 +1,7 @@
 # RT Game Engine
 
-A from-scratch game engine written in **Rust** using **wgpu**, featuring real-time Ray Tracing and Physically Based Rendering (PBR),
-built in a year as a computer graphics learning project.
+A game engine written in **Rust** from scratch using **wgpu**, featuring real-time Ray Tracing and Physically Based Rendering (PBR).
+Built in a year as a computer graphics learning project.
 
 ![Rust_Cube](docs/media/rust_cube.png)
 
