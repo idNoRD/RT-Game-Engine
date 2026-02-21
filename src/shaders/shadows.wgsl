@@ -11,12 +11,16 @@ struct CameraUniform {
 }
 struct Tri {
     v0: vec3<f32>,
-    _padding0: f32,
+    uc0: f32,
     v1: vec3<f32>,
-    _padding1: f32,
+    vc0: f32,
     v2: vec3<f32>,
-    _padding2: f32,
+    meta_data: u32,
+
+    uvc1: vec2<f32>,
+    uvc2: vec2<f32>,
 }
+
 struct AABB {
     position: vec3<f32>,
     _padding0: f32,
@@ -57,16 +61,23 @@ struct Chunk {
 struct Light {
     position: vec3<f32>,
     strength: f32,
-    color: vec3<f32>,
+    colour: vec3<f32>,
     transparency: f32,
+}
+struct Graphics {
+    shadows: u32,
+    reflections: u32,
+    upscale: u32,
+    pad0: u32,
 }
 struct Meta {
     resolution: vec2<u32>,
     _padding: vec2<u32>,
+    settings: Graphics,
 }
 
-const PRIMARY_RAY_MIN_T: f32 = 1e-3;
-const SHADOW_RAY_MIN_T: f32 = 5e-3; 
+const PRIMARY_RAY_MIN_T: f32 = 1e-4;
+const SHADOW_RAY_MIN_T: f32 = 1e-3; 
 
 @group(0) @binding(0) var<uniform> camera: CameraUniform;
 @group(0) @binding(1) var<storage, read> tris: array<Tri>;
@@ -74,12 +85,19 @@ const SHADOW_RAY_MIN_T: f32 = 5e-3;
 @group(1) @binding(0) var<storage, read> chunks: array<Chunk, 25>;
 @group(1) @binding(1) var<storage, read> chunk_instances: array<u32>;
 
-@group(2) @binding(0) var shadow_output: texture_storage_2d<rgba16float, write>;
-@group(2) @binding(1) var<storage, read_write> meta_data: Meta;
-@group(2) @binding(2) var<storage, read> global_inst: array<Inst>;
+@group(2) @binding(0) var depth_texture: texture_depth_2d;
+@group(2) @binding(1) var shadow_output: texture_storage_2d<rgba16float, write>;
+@group(2) @binding(2) var<storage, read_write> meta_data: Meta;
+@group(2) @binding(3) var<storage, read> global_inst: array<Inst>;
 
 @group(3) @binding(0) var<storage, read> bvh_nodes: array<BvhNode>;
 @group(3) @binding(1) var<storage, read> lights: array<Light>;
+
+@group(4) @binding(0) var sky: texture_cube<f32>;
+@group(4) @binding(1) var sky_sampler: sampler;
+@group(4) @binding(2) var textures: binding_array<texture_2d<f32>>;
+@group(4) @binding(3) var normals: binding_array<texture_2d<f32>>;
+@group(4) @binding(4) var samplers: sampler;
 
 fn safe_normalize(v: vec3<f32>) -> vec3<f32> {
     let len2 = dot(v, v);
@@ -114,11 +132,7 @@ fn aabb_intersect(ray: Ray, min_pos: vec3<f32>, max_pos: vec3<f32>) -> f32 {
     if (tmax < 0.0 || tmin > tmax) {
         return -1.0;
     }
-    if (tmin >= 0.0) {
-        return tmin;
-    } else {
-        return tmax;
-    }; 
+    return max(tmin, 0.0);
 }
 
 fn check_intersection(ray: Ray, tri: Tri, minT: f32, maxT: f32) -> vec4<f32> {
@@ -158,22 +172,30 @@ fn check_intersection(ray: Ray, tri: Tri, minT: f32, maxT: f32) -> vec4<f32> {
     return vec4<f32>(-1.0, 0.0, 0.0, 0.0);
 }
 
+struct HitInfo {
+    info: vec4<f32>,
+    tri: Tri,
+}
 
-fn traverse_bvh(ray: Ray, inst: Inst, h_min: f32, h_max: f32, id: vec3<u32>) -> vec4<f32> {
-    var stack: array<u32, 128>;
+
+fn traverse_bvh(ray: Ray, inst: Inst, h_min: f32, h_max: f32, _id: vec3<u32>) -> HitInfo {
+    var stack: array<u32, 64>;
     var stack_top: u32 = 0u;
     var closest_hit_local = h_max;
     var closest_hit_world = h_max;
-    var hit_info = vec4<f32>(-1.0,0.0,0.0,0.0);
-
-    let nodes_len = arrayLength(&bvh_nodes);
-    let tris_len = arrayLength(&tris);
+    let dummy_tri = Tri(
+        vec3<f32>(0.0, 0.0, 0.0),
+        0.0,
+        vec3<f32>(0.0, 0.0, 0.0),
+        0.0,
+        vec3<f32>(0.0, 0.0, 0.0),
+        0u,
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(0.0, 0.0),
+    );
+    var hit_info = HitInfo(vec4<f32>(-1.0, 0.0, 0.0, 0.0), dummy_tri);
 
     let root_index = inst.aabb.root_bvh + inst.aabb.bvh_offset;
-
-    if (root_index == 0u || root_index >= nodes_len) {
-        return hit_info;
-    }
     stack[stack_top] = root_index;
     stack_top+=1u;
 
@@ -209,10 +231,6 @@ fn traverse_bvh(ray: Ray, inst: Inst, h_min: f32, h_max: f32, id: vec3<u32>) -> 
             let start = node.base_children[0]+offset;
             let end = node.base_children[1]+offset;
 
-            if (start >= tris_len || end > tris_len) {
-                continue;
-            }
-
             for (var i = start; i<end; i++) {
                 let intersect = check_intersection(local_ray, tris[i], h_min, closest_hit_local);
                 if (intersect.x>=0.0) {
@@ -222,7 +240,7 @@ fn traverse_bvh(ray: Ray, inst: Inst, h_min: f32, h_max: f32, id: vec3<u32>) -> 
                     if (world_t < closest_hit_world) {
                         closest_hit_world = world_t;
                         closest_hit_local = intersect.x;
-                        hit_info = vec4<f32>(world_t, intersect.y, intersect.z, 1.0);
+                        hit_info = HitInfo(vec4<f32>(world_t, intersect.y, intersect.z, 1.0), tris[i]);
                     }
                 }
             }
@@ -231,11 +249,11 @@ fn traverse_bvh(ray: Ray, inst: Inst, h_min: f32, h_max: f32, id: vec3<u32>) -> 
             let c0 = node.base_children[0]+offset;
             let c1 = node.base_children[1]+offset;
             
-            if (c0 < nodes_len && stack_top < 128u) {
+            if (stack_top < 64u) {
                 stack[stack_top] = c0;
                 stack_top += 1u;
             }
-            if (c1 < nodes_len && stack_top < 128u) {
+            if (stack_top < 64u) {
                 stack[stack_top] = c1;
                 stack_top += 1u;
             }
@@ -245,45 +263,133 @@ fn traverse_bvh(ray: Ray, inst: Inst, h_min: f32, h_max: f32, id: vec3<u32>) -> 
     return hit_info;
 }
 
-fn is_light_blocked(ray: Ray, light_pos: vec3<f32>, max: f32) -> vec2<f32> { 
-    var min_d = max; 
-    let to_light = light_pos-ray.origin; 
-    let dist = length(to_light); 
-    let bias = SHADOW_RAY_MIN_T; 
-    let light_dir = safe_normalize(to_light); 
-    let light_ray = Ray(ray.origin + light_dir * bias, light_dir); 
+fn is_light_blocked(ray: Ray, light_pos: vec3<f32>, max: f32) -> vec2<f32> {
 
-    for (var i = 0u; i<arrayLength(&global_inst); i++) {
-        let intr = traverse_bvh(light_ray, global_inst[i], SHADOW_RAY_MIN_T, max, vec3<u32>(0u)); 
-        if (intr.x>0.0) { 
-            min_d = min(min_d, intr.x); 
-        } 
-    } 
-    if (min_d >= max) { 
-        return vec2<f32>(1.0, 0.0); 
+    for (var i = 0u; i < arrayLength(&global_inst); i++) {
+        let intr = traverse_bvh(ray, global_inst[i], SHADOW_RAY_MIN_T, max, vec3<u32>(0u));
+        if (intr.info.x <= max && intr.info.x >= 0.0) {
+            return vec2<f32>(0.2, 0.0);
+        }
     }
-    let max_light_dist = min(max, 50.0);
-    let t = clamp(min_d / max_light_dist, 0.0, 1.0); 
-    let min_vis = 0.1; // darkest shadow
-    let max_vis = 0.5; // brightest shadow
-    let visibility = mix(min_vis, max_vis, t); 
-    return vec2<f32>(visibility, t);
+    return vec2<f32>(1.0, 0.0);
+}
+
+fn fresnel_schlick(c: f32, x: vec3<f32>) -> vec3<f32> {
+    return x + (1.0 - x) * pow(1.0 - c, 5.0);
+}
+
+fn distribution_ggx(N: vec3<f32>, H: vec3<f32>, roughness: f32, PI: f32) -> f32 {
+    let a  = roughness * roughness;
+    let a2 = a * a;
+    let NdotH = max(dot(N, H), 0.0);
+    let NdotH2 = NdotH * NdotH;
+
+    let denom = (NdotH2 * (a2 - 1.0) + 1.0);
+    return a2 / max(PI * denom * denom, 1e-6);
+}
+
+fn geometry_schlick_ggx(NdotV: f32, roughness: f32) -> f32 {
+    let r = roughness + 1.0;
+    let k = (r * r) / 8.0;
+    return NdotV / (NdotV * (1.0 - k) + k);
+}
+
+fn geometry_smith(N: vec3<f32>, V: vec3<f32>, L: vec3<f32>, roughness: f32) -> f32 {
+    let NdotV = max(dot(N, V), 0.0);
+    let NdotL = max(dot(N, L), 0.0);
+    let ggx1 = geometry_schlick_ggx(NdotV, roughness);
+    let ggx2 = geometry_schlick_ggx(NdotL, roughness);
+    return ggx1 * ggx2;
+}
+
+fn pbr_shade(object_colour: vec3<f32>, roughness: f32, metallic: f32, world_normal: vec3<f32>, view_dir: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
+    let PI: f32 = 3.1415926;
+
+    var numLights: u32 = arrayLength(&lights);
+
+    var max_attenuation = 0.0;
+    let a_strength = 0.1;
+
+    let F0 = mix(vec3<f32>(0.04), object_colour, metallic);
+    var total = vec3<f32>(0.0);
+
+    for (var i: u32 = 0u; i<numLights; i+=1u) {
+        let current_light = lights[i];
+        let light_vector = current_light.position - pos;
+        let distance = length(light_vector);
+        
+        var attenuation = 0.0;
+        if current_light.strength==-1.0 {
+            attenuation = 1.0;
+        } else {
+            let k_linear = 0.18 / max(current_light.strength, 0.001);
+            let k_quadratic = 0.064 / max(current_light.strength, 0.001);
+            attenuation = 1.0 / (1.0 + k_linear * distance + k_quadratic * distance * distance);
+        }
+        max_attenuation = attenuation;
+        if (attenuation>0.0) {
+
+            let light_dir = normalize(light_vector);
+            let H = normalize(view_dir + light_dir);
+
+            let ndot = max(dot(world_normal, light_dir), 0.0);
+
+            if (ndot <= 0.0) { continue; }
+            // cook torrance style brdf
+
+            let emission = current_light.colour * attenuation;
+
+            let D = distribution_ggx(world_normal, H, roughness, PI);
+            let G = geometry_smith(world_normal, view_dir, light_dir, roughness);
+            let F = fresnel_schlick(max(dot(H, view_dir), 0.0), F0);
+
+            let n = D*G*F;
+            let d = max(4.0*max(dot(world_normal, view_dir), 0.0)*ndot, 1e-6);
+            let specular = n/d;
+
+            let kD = (1.0-metallic);
+
+            let diff = kD * (object_colour/PI);
+
+            total += (diff + specular) * emission * ndot;
+
+        }
+    }
+
+    let sky_mip = roughness * (max(f32(textureNumLevels(sky)-1),0.0));
+    
+    let world_reflect: vec3<f32> = reflect(-view_dir, world_normal);
+    var reflection: vec3<f32> = textureSampleLevel(sky, sky_sampler, world_reflect, sky_mip).rgb;
+    
+    let F = fresnel_schlick(max(dot(world_normal, view_dir), 0.0), F0);
+
+    let shaded = total + (reflection * F);
+    return shaded;
 }
 
 @compute @workgroup_size(8,8)
 fn ray_trace(@builtin(global_invocation_id) id: vec3<u32>) {
     let resolution = meta_data.resolution;
+    let writePixel = vec2<i32>(i32(id.x), i32(id.y));
     if (resolution.x == 0u || resolution.y == 0u) {
-        let writePixel = vec2<i32>(i32(id.x), i32(id.y));
         textureStore(shadow_output, writePixel, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         return;
     }
     if (id.x >= resolution.x || id.y >= resolution.y) {
         return;
     }
+
     let pixel = vec2<u32>(id.x,id.y);
-    let ndc_x = f32(pixel.x) / f32(resolution.x) * 2.0 - 1.0;
-    let ndc_y = f32(pixel.y) / f32(resolution.y) * 2.0 - 1.0;
+    let ndc_x = (f32(pixel.x) + 0.5) / f32(resolution.x) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (f32(pixel.y) + 0.5) / f32(resolution.y) * 2.0;
+
+
+
+    let depth = textureLoad(depth_texture, writePixel, 0);
+    if (depth >= 1.0-1e-5) {
+        textureStore(shadow_output, writePixel, vec4<f32>(1.0, 1.0, 1.0, 1.0));
+        return;
+    }
 
     let clip_near = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
     let clip_far  = vec4<f32>(ndc_x, ndc_y, 1.0, 1.0);
@@ -293,7 +399,6 @@ fn ray_trace(@builtin(global_invocation_id) id: vec3<u32>) {
 
     let eps = 1e-5;
     if (abs(pos_near.w) < eps || abs(pos_far.w) < eps) {
-        let writePixel = vec2<i32>(i32(id.x), i32(id.y));
         textureStore(shadow_output, writePixel, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         return;
     }
@@ -319,22 +424,12 @@ fn ray_trace(@builtin(global_invocation_id) id: vec3<u32>) {
             hit_count+=1u;
         }
     }
-    //sort by the dist
-    if (hit_count>1u) {
-        for (var i =0u; i<hit_count; i++) {
-            for (var x = 0u; x<hit_count-1u; x++) {
-                if (chunks_hit[x].x>chunks_hit[x+1u].x) {
-                    let swap = chunks_hit[x];
-                    chunks_hit[x] = chunks_hit[x+1u];
-                    chunks_hit[x+1u]=swap;
-                }
-            }
-        }
-    }
     var hit = false;
     var closest_hit = 500.0;
     var hit_pos = vec3<f32>(0.0,0.0,0.0);
     var inst_hit: Inst;
+    var tri_hit: Tri;
+    var tri_1bary = vec2<f32>(0.0, 0.0);
 
     for (var c = 0u; c<hit_count; c++) {
         let chunk = chunks[u32(chunks_hit[c].y)];
@@ -347,19 +442,22 @@ fn ray_trace(@builtin(global_invocation_id) id: vec3<u32>) {
             let ab = aabb_intersect(ray, inst.aabb.min, inst.aabb.max);
             if (ab>0.0) {
                 let intersect = traverse_bvh(ray, inst, PRIMARY_RAY_MIN_T, closest_hit, id);
-                if (intersect.x>=0.0) {
-                    closest_hit = intersect.x;
+                if (intersect.info.x>=0.0) {
+                    closest_hit = intersect.info.x;
                     hit = true;
-                    hit_pos = ray.origin+ray.direction*intersect.x;
+                    hit_pos = ray.origin+ray.direction*intersect.info.x;
                     inst_hit = inst;
+                    tri_hit = intersect.tri;
+                    tri_1bary = intersect.info.yz;
                 }
             }
         }
     }
-    var lit = 0.1;
+    var lit = 1.0;
     var dist = 0.0;
     var lights_hit = 0u;
     if (hit) {
+        lit = 0.1;
         let hit_dist = abs(length(camera.view_pos.xyz - hit_pos));
         for (var i = 0u; i<arrayLength(&lights); i++) {
             let light = lights[i];
@@ -392,6 +490,123 @@ fn ray_trace(@builtin(global_invocation_id) id: vec3<u32>) {
         dist = dist/f32(lights_hit);
 
     }
-    let writePixel = vec2<i32>(i32(id.x),i32(id.y));
-    textureStore(shadow_output, writePixel, vec4<f32>(lit, dist, 0.0, 1.0));
+    var reflection_colour: vec3<f32> = vec3<f32>(0.0);
+    if (hit && meta_data.settings.reflections == 3u) {
+        let e1 = tri_hit.v1 - tri_hit.v0;
+        let e2 = tri_hit.v2 - tri_hit.v0;
+        let local_n = safe_normalize(cross(e1, e2));
+
+        let model = inst_hit.transform * inst_hit.rotate;
+        var world_n = safe_normalize((model * vec4f(local_n, 0.0)).xyz);
+
+        let tex_id = tri_hit.meta_data & 0xFFu;
+        let rough_u = (tri_hit.meta_data >> 8u) & 0xFFu;
+
+        let roughness = f32(rough_u) / 255.0;
+
+        let u = tri_1bary.x;
+        let v = tri_1bary.y;
+        let w = 1.0 - u - v;
+
+        let uv0 = vec2<f32>(tri_hit.uc0, 1.0-tri_hit.vc0);
+        let uv1 = vec2<f32>(tri_hit.uvc1.x, 1.0-tri_hit.uvc1.y);
+        let uv2 = vec2<f32>(tri_hit.uvc2.x, 1.0-tri_hit.uvc2.y);;
+        let uv = w * uv0 + u * uv1 + v * uv2;
+
+        let normal = textureSampleLevel(normals[tex_id], samplers, uv, 0.0).rgb;
+        var tangent_normal = normal * 2.0 - 1.0;
+        tangent_normal = safe_normalize(mix(vec3f(0.0, 0.0, 1.0), tangent_normal, 0.25));
+
+        let duv1 = uv1 - uv0;
+        let duv2 = uv2 - uv0;
+
+        let f = 1.0 / (duv1.x * duv2.y - duv2.x * duv1.y);
+
+        var T = (model*vec4<f32>(
+            f * (duv2.y * e1.x - duv1.y * e2.x),
+            f * (duv2.y * e1.y - duv1.y * e2.y),
+            f * (duv2.y * e1.z - duv1.y * e2.z),
+            0.0,
+        )).xyz;
+
+        let N = world_n;
+        T = normalize(T - N * dot(T, N));
+        let B = cross(N, T);
+        let tbn = mat3x3f(T, B, N);
+
+        let world_normal = normalize(tbn * tangent_normal);
+        
+        let view_dir = normalize(camera.view_pos.xyz - hit_pos);
+        let reflect_dir = normalize(reflect(-view_dir, world_normal));
+
+        if (roughness<=0.4) {
+            var closest_reflect = 500.0;
+            var tri_bary = vec2<f32>(0.0, 0.0);
+            var tri_hit = Tri(
+                vec3<f32>(0.0, 0.0, 0.0),
+                0.0,
+                vec3<f32>(0.0, 0.0, 0.0),
+                0.0,
+                vec3<f32>(0.0, 0.0, 0.0),
+                0u,
+                vec2<f32>(0.0, 0.0),
+                vec2<f32>(0.0, 0.0),
+            );
+            var inst: Inst;
+            var reflected_pos: vec3<f32>;
+
+            for (var i = 0u; i < arrayLength(&global_inst); i++) {
+                let reflect_ray = Ray(hit_pos + world_n * 0.001, reflect_dir);
+                let intr = traverse_bvh(reflect_ray, global_inst[i], 0.0001, closest_reflect, id);
+                if (intr.info.x >= 0.0 && intr.info.x < closest_reflect) {
+                    closest_reflect = intr.info.x;
+                    tri_bary = vec2<f32>(intr.info.y, intr.info.z);
+                    tri_hit = intr.tri;
+                    inst = global_inst[i];
+                    reflected_pos = reflect_ray.origin + reflect_ray.direction * intr.info.x;
+                }
+            }
+            if closest_reflect < 500.0 {
+                let e1 = tri_hit.v1 - tri_hit.v0;
+                let e2 = tri_hit.v2 - tri_hit.v0;
+                let local_n = safe_normalize(cross(e1, e2));
+
+                let model = inst.transform * inst.rotate;
+                var world_n = safe_normalize((model * vec4f(local_n, 0.0)).xyz);
+                let view_dir = safe_normalize(hit_pos - reflected_pos);
+
+                let u = tri_bary.x;
+                let v = tri_bary.y;
+                let w = 1.0 - u - v;
+
+                let uv0 = vec2<f32>(tri_hit.uc0, 1.0-tri_hit.vc0);
+                let uv1 = vec2<f32>(tri_hit.uvc1.x, 1.0-tri_hit.uvc1.y);
+                let uv2 = vec2<f32>(tri_hit.uvc2.x, 1.0-tri_hit.uvc2.y);
+
+                let uv = w * uv0 + u * uv1 + v * uv2;
+
+                let tex_id = tri_hit.meta_data & 0xFFu;
+
+                let rough_u = (tri_hit.meta_data >> 8u) & 0xFFu;
+                let metallic_u = (tri_hit.meta_data >> 16u) & 0xFFu;
+
+                let metallic = f32(metallic_u) / 255.0;
+                //let sim_roughness = f32(rough_u) / 255.0;
+                
+                let limit = f32(textureNumLevels(textures[tex_id])-1);
+                let reflection_mip = min(roughness *limit, limit);
+                let object_colour = textureSampleLevel(textures[tex_id], samplers, uv, reflection_mip).rgb;
+                reflection_colour = pbr_shade(object_colour, roughness, metallic, world_n, view_dir, reflected_pos);
+
+            } else {
+                let mip = roughness * (max(f32(textureNumLevels(sky)-1),0.0));
+                reflection_colour = textureSampleLevel(sky, sky_sampler, reflect_dir, mip).rgb;
+            }
+        } else {
+            let mip = roughness * (max(f32(textureNumLevels(sky)-1),0.0));
+            reflection_colour = textureSampleLevel(sky, sky_sampler, reflect_dir, mip).rgb;
+        }
+    }
+
+    textureStore(shadow_output, writePixel, vec4<f32>(reflection_colour, lit));
 }

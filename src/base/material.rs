@@ -1,18 +1,20 @@
 use anyhow::{anyhow, Result};
 use cgmath::{InnerSpace, Vector3};
 use image::ImageBuffer;
+use std::cmp::min;
 use std::env::current_dir;
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 use wgpu::Extent3d;
 
 use crate::model::models::BinaryTexture;
-use crate::shaders::mipgen::{self, Irradiance};
-use crate::shaders::sky::Env;
+use crate::shaders::mipgen::{self, Irradiance, MipGen};
 
 use super::bind_group;
 #[derive(Clone, Debug)]
 pub struct Material {
     pub bind_group: wgpu::BindGroup,
+    pub view: wgpu::TextureView,
+    pub normal_view: wgpu::TextureView,
 }
 
 #[repr(C, align(16))]
@@ -42,15 +44,34 @@ pub struct SimpleTexture {
     pub dimensions: (u32, u32),
     pub texture_size: Extent3d,
 }
+
+fn srgb_to_linear_u8(v: u8) -> u8 {
+    let srgb = v as f32 / 255.0;
+    let linear = if srgb <= 0.04045 {
+        srgb / 12.92
+    } else {
+        ((srgb + 0.055) / 1.055).powf(2.4)
+    };
+    (linear.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+fn convert_albedo_to_linear(buffer: &mut ImageBuffer<image::Rgba<u8>, Vec<u8>>) {
+    for pixel in buffer.pixels_mut() {
+        pixel.0[0] = srgb_to_linear_u8(pixel.0[0]);
+        pixel.0[1] = srgb_to_linear_u8(pixel.0[1]);
+        pixel.0[2] = srgb_to_linear_u8(pixel.0[2]);
+    }
+}
+
 pub fn load_txt(
     bin: Vec<u8>,
     device: &wgpu::Device,
     filename: &str,
     rgba: bool,
     size: Option<(u32, u32)>,
-    norm: bool,
-) -> SimpleTexture {
-    let converted: ImageBuffer<image::Rgba<_>, Vec<_>>;
+    decode_srgb: bool,
+) -> (SimpleTexture, u32) {
+    let mut converted: ImageBuffer<image::Rgba<_>, Vec<_>>;
     let dimensions: (u32, u32);
     if rgba {
         converted = ImageBuffer::from_raw(size.unwrap().0, size.unwrap().1, bin).unwrap();
@@ -60,35 +81,38 @@ pub fn load_txt(
         converted = loaded_image.to_rgba8();
         dimensions = converted.dimensions();
     }
+    if decode_srgb {
+        convert_albedo_to_linear(&mut converted);
+    }
     let texture_size = wgpu::Extent3d {
         width: dimensions.0,
         height: dimensions.1,
         depth_or_array_layers: 1,
     };
-    let format = if norm {
-        wgpu::TextureFormat::Rgba8Unorm
-    } else {
-        wgpu::TextureFormat::Rgba8UnormSrgb
-    };
+    let mip_level_count = (min(dimensions.0, dimensions.1) as f32).log2().floor() as u32 + 1;
     let texture_descriptor = wgpu::TextureDescriptor {
         label: Some(filename),
         size: texture_size,
-        mip_level_count: 1,
+        mip_level_count,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format,
+        format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[format],
+            | wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::STORAGE_BINDING,
+        view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
     };
     let texture = device.create_texture(&texture_descriptor);
-    SimpleTexture {
-        texture,
-        converted,
-        dimensions,
-        texture_size,
-    }
+    (
+        SimpleTexture {
+            texture,
+            converted,
+            dimensions,
+            texture_size,
+        },
+        mip_level_count,
+    )
 }
 impl Material {
     pub fn new(
@@ -100,48 +124,48 @@ impl Material {
         from_binary: bool,
         binary_texture: Option<BinaryTexture>,
         binary_normal: Option<BinaryTexture>,
-        env: &Env,
         pbr: PBR,
-        irradiance_map: &Irradiance,
+        mipgen: &MipGen,
+        encoder: &mut wgpu::CommandEncoder,
     ) -> Self {
         let texture: SimpleTexture;
         let norm_texture: SimpleTexture;
+        let mips: u32;
+        let norm_mips: u32;
         if from_binary {
             let binary_texture = binary_texture.unwrap();
-
             if let Some(binary_normal) = binary_normal {
-                norm_texture = load_txt(
-                binary_normal.diffuse,
-                &device,
-                norm_filename,
-                true,
-                Some((binary_normal.width, binary_normal.height)),
-                true,
-            );
+                (norm_texture,norm_mips) = load_txt(
+                    binary_normal.diffuse,
+                    &device,
+                    norm_filename,
+                    true,
+                    Some((binary_normal.width, binary_normal.height)),
+                    false,
+                );
             } else {
-                norm_texture = load_txt(
-                load_binary("src/img/flatMap.png").unwrap(),
-                &device,
-                norm_filename,
-                false,
-                None,
-                true,
-            );
+                (norm_texture,norm_mips) = load_txt(
+                    load_binary("src/img/flatMap.png").unwrap(),
+                    &device,
+                    norm_filename,
+                    false,
+                    None,
+                    false,
+                );
             }
-            texture = load_txt(
+            (texture,mips) = load_txt(
                 binary_texture.diffuse,
                 &device,
                 filename,
                 true,
                 Some((binary_texture.width, binary_texture.height)),
-                false,
+                true,
             );
-            
         } else {
             let bytes = load_binary(&filename).unwrap();
             let norm_bytes = load_binary(&norm_filename).unwrap();
-            texture = load_txt(bytes, device, filename, false, None, false);
-            norm_texture = load_txt(norm_bytes, device, norm_filename, false, None, true);
+            (texture,mips) = load_txt(bytes, device, filename, false, None, true);
+            (norm_texture,norm_mips) = load_txt(norm_bytes, device, norm_filename, false, None, false);
         }
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -174,21 +198,31 @@ impl Material {
             norm_texture.texture_size,
         );
 
-        let view = texture
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler_descriptor = wgpu::SamplerDescriptor {
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
             address_mode_w: wgpu::AddressMode::Repeat,
             min_filter: wgpu::FilterMode::Linear,
             mag_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
-        };
-        let sampler = device.create_sampler(&sampler_descriptor);
-        let norm_view = norm_texture
+        });
+
+        mipgen.gen_mips(device, encoder, &texture.texture, &sampler,mips);
+        mipgen.gen_mips(device, encoder, &norm_texture.texture, &sampler, norm_mips);
+        let view = texture.texture.create_view(&wgpu::TextureViewDescriptor {
+            base_mip_level: 0,
+            mip_level_count: Some(mips),
+            ..Default::default()
+        });
+
+        let normal_view = norm_texture
             .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+            .create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level: 0,
+                mip_level_count: Some(norm_mips),
+                ..Default::default()
+            });
 
         let pbr_buffer = device.create_buffer_init(&BufferInitDescriptor {
             label: Some("PBR settings"),
@@ -198,18 +232,14 @@ impl Material {
 
         let mut builder = bind_group::Builder::new(device);
         builder.set_layout(layout);
-        builder.add_material(
-            &view,
-            &sampler,
-            &norm_view,
-            &env.view,
-            &env.sampler,
-            &pbr_buffer,
-            &irradiance_map,
-        );
+        builder.add_material(&view, &sampler, &normal_view, &pbr_buffer);
         let bind_group = builder.build(filename);
 
-        Material { bind_group }
+        Material {
+            bind_group,
+            view,
+            normal_view,
+        }
     }
     pub fn create_2d_texture(
         device: &wgpu::Device,
@@ -282,7 +312,10 @@ impl Depth {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: Depth::DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         };
         let _texture = device.create_texture(&desc);
@@ -306,6 +339,8 @@ impl Depth {
         }
     }
 }
+
+#[derive(Clone)]
 pub struct CubeTexture {
     pub texture: wgpu::Texture,
     pub sampler: wgpu::Sampler,
@@ -478,7 +513,8 @@ impl HdrLoader {
             wgpu::TextureUsages::STORAGE_BINDING
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_DST,
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
             label,
             6,
             wgpu::TextureViewDimension::Cube,
@@ -517,7 +553,7 @@ impl HdrLoader {
             compute_pass.set_bind_group(0, &binding, &[]);
             compute_pass.dispatch_workgroups(work_num, work_num, 6);
         }
-        let mipgen = mipgen::MipGen::new(&device);
+        let mipgen = mipgen::MipCube::new(&device);
         mipgen.gen_mips(
             &device,
             &mut encoder,
@@ -525,6 +561,8 @@ impl HdrLoader {
             &dst.sampler,
             dst_size,
             mip_level_count,
+            1024,
+            64,
         );
 
         let irradience = Irradiance::new(&device);

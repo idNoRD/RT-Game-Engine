@@ -34,19 +34,43 @@ struct Face {
 };
 
 fn get_face(face_index: u32) -> Face {
-    if (face_index == 0u) { // +X
-        return Face(vec3(1.0, 0.0, 0.0),  vec3(0.0, 1.0, 0.0),  vec3(0.0, 0.0, -1.0));
-    } else if (face_index == 1u) { // -X
-        return Face(vec3(-1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0),  vec3(0.0, 0.0,  1.0));
-    } else if (face_index == 2u) { // +Y
-        return Face(vec3(0.0, 1.0, 0.0),  vec3(0.0, 0.0, -1.0), vec3(1.0, 0.0,  0.0));
-    } else if (face_index == 3u) { // -Y
-        return Face(vec3(0.0, -1.0, 0.0), vec3(0.0, 0.0,  1.0), vec3(1.0, 0.0,  0.0));
-    } else if (face_index == 4u) { // +Z
-        return Face(vec3(0.0, 0.0, 1.0),  vec3(0.0, 1.0, 0.0),  vec3(1.0, 0.0,  0.0));
+    if (face_index == 0u) {
+        return Face(
+            vec3(1.0, 0.0, 0.0),
+            vec3(0.0, 1.0, 0.0),
+            vec3(0.0, 0.0, -1.0)
+            );
+    } else if (face_index == 1u) {
+        return Face(
+            vec3(-1.0, 0.0, 0.0),
+            vec3(0.0, 1.0, 0.0), 
+            vec3(0.0, 0.0,  1.0)
+            );
+    } else if (face_index == 2u) {
+        return Face(
+            vec3(0.0, 1.0, 0.0),
+            vec3(0.0, 0.0, -1.0),
+            vec3(1.0, 0.0,  0.0)
+            );
+    } else if (face_index == 3u) {
+        return Face(
+            vec3(0.0, -1.0, 0.0),
+            vec3(0.0, 0.0, 1.0), 
+            vec3(1.0, 0.0,  0.0)
+            );
+    } else if (face_index == 4u) {
+        return Face(
+            vec3(0.0, 0.0, 1.0),
+            vec3(0.0, 1.0, 0.0),
+            vec3(1.0, 0.0,  0.0)
+            );
+    } else {
+        return Face(
+            vec3(0.0, 0.0, -1.0),
+            vec3(0.0, 1.0, 0.0), 
+            vec3(-1.0, 0.0, 0.0)
+            );
     }
-    // -Z
-    return Face(vec3(0.0, 0.0, -1.0), vec3(0.0, 1.0, 0.0), vec3(-1.0, 0.0, 0.0));
 }
 
 @compute @workgroup_size(8, 8, 1)

@@ -18,13 +18,13 @@ pub struct Jump {
     pub cayote_time_limit: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
+#[derive(Debug, Copy, Clone, Pod, Zeroable)]
 pub struct CameraUniform {
     pub view_proj: [[f32; 4]; 4],
     view_pos: [f32; 4],
     view: [[f32; 4]; 4],
     inv_proj: [[f32; 4]; 4],
-    inv_view: [[f32; 4]; 4],
+    pub inv_view: [[f32; 4]; 4],
 }
 pub struct CameraController {
     speed: f32,
@@ -39,6 +39,9 @@ pub struct CameraController {
     prev_mouse: (f32, f32),
     is_jump_requested: bool,
 }
+pub const OPENGL_TO_WGPU_MATRIX: cgmath::Matrix4<f32> = cgmath::Matrix4::new(
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5, 1.0,
+);
 impl CameraController {
     pub fn new(window: &glfw::Window, speed: f32, sensitivity: f32) -> Self {
         let (width, height) = window.get_size();
@@ -152,7 +155,7 @@ impl CameraUniform {
             Vector3::unit_y(),
         );
         let proj_matrix = proj.calc_matrix();
-        self.view_proj = (proj_matrix * view_matrix).into();
+        self.view_proj = (OPENGL_TO_WGPU_MATRIX * proj_matrix * view_matrix).into();
         self.view_pos = camera.position.to_homogeneous().into();
         self.view = Matrix4::look_at_rh(
             camera.position,
@@ -162,6 +165,16 @@ impl CameraUniform {
         .into();
         self.inv_proj = proj_matrix.invert().unwrap().into();
         self.inv_view = view_matrix.invert().unwrap().into();
+    }
+    pub fn from_mats(view: Matrix4<f32>, proj: Matrix4<f32>, eye: Point3<f32>) -> Self {
+        let view_proj: [[f32;4];4] = (OPENGL_TO_WGPU_MATRIX * proj * view).into();
+        Self {
+            view_proj: view_proj,
+            view_pos: [eye.x, eye.y, eye.z, 1.0],
+            view: view.into(),
+            inv_proj: proj.invert().unwrap().into(),
+            inv_view: view.invert().unwrap().into(),
+        }
     }
 }
 

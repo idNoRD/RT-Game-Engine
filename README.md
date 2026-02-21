@@ -1,9 +1,8 @@
 # RT Game Engine
 
-A from-scratch game engine written in **Rust** using **wgpu**, featuring real-time Ray Tracing and Physically Based Rendering (PBR),
-built in a year as a computer graphics learning project.
+A from-scratch game engine written in **Rust** using **WGPU**, featuring real-time **Ray Tracing** and Physically Based Rendering (PBR)
 
-![Rust_Cube](docs/media/rust_cube.png)
+![Rust Logo](docs/media/spinning_rust.gif)
 
 ## Tech
 - **Language:** Rust
@@ -20,7 +19,7 @@ Shadows are generated via a **shadow-mask approach**:
 - Soft shadows are currently approximated by filtering rather than true multi-ray sampling.<br>
 
 **Acceleration:**
-- The world is partitioned into spatial chunks
+- The world is partitioned into spatial chunks.
 - Each frame, the engine determines which chunks are needed/visible and streams only their child geometry into GPU buffers.
 - This keeps VRAM usage under control in large scenes and avoids irrelevant geometry.
 - BVH intersection tests are then used to efficiently rule out unneeded triangles for each ray.<br>
@@ -28,21 +27,20 @@ Shadows are generated via a **shadow-mask approach**:
 Currently, BVH rebuilds are required for object rotation because the AABB bounds change. This can be expensive for dense geometry, making translation-only updates favourable.
 
 ### Example:
-This is an example of the shadows. In the bottom-left corner is a debug view of the shadow mask.<br>
-- **Red:** Shadow visibility (0 = Occluded, 1 = Fully lit)
-- **Green:** Distance from the surface to the blocker divided by the distance to the light source, used for blur effects
-- **Blue:** Currently unused, but used to be mapped to a 0-1 importance value.
+The first image shows an object casting a shadow, while the second is its respective shadow mask.
 
-![Shadows](docs/media/shadow.png)
+![Shadows](docs/media/shadows.png)
+![Shadow Mask](docs/media/shadow_mask.png)
 
 
-## Render Pipeline (Overview)
+## Render Pipeline (Overview) 
 1. **Scene updates:** Instance and collision updates
 2. **Acceleration updates:** Chunks have their child objects updated and BVHs are refit when needed.
-3. **Ray Tracing Pass:** Half-res shadow mask is computed on the GPU
-4. **Upscale/Blur Pass:** Bilateral blur is used to upscale the shadow mask to full-res
-5. **Raster Pass:** Objects are drawn and shaded using PBR lighting and the upscaled shadow mask
-6. **Post-Processing:** Tone mapping + Colour Grading
+3. **Ray Tracing Pass:** Shadow mask (and RT reflections if enabled) are computed on the GPU
+4. **Upscale/Blur Pass:** Bilateral blur is used to upscale the shadow mask (if needed) to native resolution
+5. **Reflection Probe capture:** The scene is rendered into a cubemap from the camera's origin (for **Low** and **Medium** quality settings)
+6. **Raster Pass:** Objects are drawn and shaded using PBR lighting and the upscaled shadow mask
+7. **Post-Processing:** Tone mapping + Colour Grading
 
 ## Physically Based Rendering (PBR)
 The renderer uses a standard metallic/roughness workflow:
@@ -52,7 +50,7 @@ The renderer uses a standard metallic/roughness workflow:
   - **Geometry term:** Smith masking-shadowing (Schlick-GGX)
 - Image-based lighting (IBL):
   - **Diffuse irradiance map**
-  - **Prefiltered environment map** using mip levels for roughness-based reflection blur
+  - **Prefiltered environment map** using mip levels for roughness-based reflection blur.
 
 ## PBR Screenshots:  
 
@@ -80,19 +78,85 @@ These are screenshots of the same model shown with different PBR values
 
 ### Different normal map
 
-![Bead blasted metal](docs/media/bead_blasted_normalMap.png)
+![Normal Map](docs/media/bead_blasted_normalMap.png)
+
+---
+## Reflection Probes
+Reflections for **Low** and **Medium** use a reflection probe.
+- A **reflection probe** centered on the camera.
+- Every frame, the scene is **rendered** from each of the cube's six faces.
+- The hidden render is then used for reflections in the shader.
+
+**Benefits**
+- **Low** compute cost
+- Can be easily filtered for PBR
+- Compute **doesn't scale** with scene complexity
+
+**Limitations**
+- **Approximated** reflections
+- Prone to parallax errors due to the **lack of depth**
+- **Not World Space**; can only reflect onto **objects visible from the camera's position**
+
+![Probe example 1](docs/media/probe0.png)
 
 ---
 
+Sometimes reflections from the probe can start to break, as seen here:
+
+![Parallax Error](docs/media/probe_glitch.png)
+
+---
+## Ray Tracing for Reflections
+Ray Tracing can be used for Reflections
+- **Texture references** are pooled and de-duplicated, then sent to the GPU.
+- Utilises the **pre-existing** Ray Tracing pass for shadows; is calculated per pixel.
+- A ray is reflected from the visible point, and hits another triangle.
+- The intersected geometry is sampled, then rendered using PBR.
+- **Reflected colors** are stored in the **RGB** channels of the Shadow Mask, while shadow visibility is packed into the Alpha channel.
+
+**Benefits**
+- **Accurate** reflections
+- **Dynamic** - updated per frame
+- **World Space**; reflections can show **occluded objects**
+- **No visual artifacts**
+
+**Limitations**
+- **High compute cost** (averages at ~30 fps in moderately simple scenes)
+- **Cannot be upscaled** as the current upscale pass only processes the Alpha channel
+
+![Example image0](docs/media/rt_full.png)
+![Example image1](docs/media/rt.png)
+![Example image2](docs/media/rt_reflections.png)
+
+---
+
+## Graphics
+The quality of different features is decided based on its individual graphics setting (0: Disabled, 1: Low, 2: Medium, 3: High)
+### Ray Tracing
+Adjusts shadow mask **resolution**
+- **Disabled:** Uses direction based shading for objects; lacks shadows.
+- **Low:** 1/4 resolution
+- **Medium:** 1/2 resolution
+- **High:** Native resolution (recommended for RT reflections)
+
+### Reflections
+Adjusts reflection type and quality
+- **Disabled:** Simple skybox reflections
+- **Low:** Reflection Probes with a 256x256px resolution per face
+- **Medium:** Reflection Probes with a 512x512px resolution per face
+- **High**: Ray Traced Reflections
+
 ## Benchmarks
 
-**Multiple stress tests were performed using duplicate instances of a high-poly sphere (~1.015M triangles per instance).** <br>
+**In standard scenes** without extreme polygon counts, the engine maintains a stable **60 FPS**. To push the limits, multiple stress tests were performed using duplicate instances of a **high-poly sphere** (~1.015M triangles per instance).
 
 ![High-poly_sphere](docs/media/sphere.png)
 
 - **Test Device:** Apple MacBook Pro (M2 Pro)
-- **Resolution:** 1440p (external monitor)
-- **Note:** Benchmarks use compute-based ray tracing (no hardware RT acceleration such as MetalRT).
+- **Resolution:** 1440p
+- **Graphics** 
+  - **Ray Tracing:** Medium (1/2 resolution)
+  - **Reflections:** Skybox Reflections
 
 | Instances | Approx. Triangles In Frame| FPS |
 |----------:|--------------------------:|----:|
@@ -103,24 +167,27 @@ These are screenshots of the same model shown with different PBR values
 
 Performance degrades sub-linearly relative to triangle count, indicating effective chunk culling and BVH traversal.
 
-## Known Limitations
+## Limitations
 - No Global Illumination
 - No true area-light soft shadows
-- BVH rebuild cost when objects rotate
 - Real transparency and Refraction not supported
 - No Volumetrics (e.g. fog)
 - Models are rendered in full detail; no LOD
-- Reflections use Skybox; no World-Space or SSR
 - Compute-based ray tracing only (no hardware RT such as MetalRT/DXR)
+- The current Ray Tracing is far from optimised
 
 ## Attribution
 This project started from the [Learn WGPU](https://sotrh.github.io/learn-wgpu/) tutorial (MIT licensed) as a starting point for wgpu setup and basic rendering. Credit to the Learn WGPU authors.
 
-The codebase has since been substantially reworked and expanded; the ray tracing pipeline, PBR/IBL implementation, Chunk Streaming, BVH acceleration, and engine architecture are original work.
+The codebase has since been substantially reworked and expanded; the ray traced shadows and reflections, PBR/IBL implementation, BVH acceleration, and engine architecture are original work.
+
+---
+
+The Rust logo is a trademark of the Rust Foundation. This project is an independent work and not an official Rust Foundation product.
 
 ## Third-Party Assets
 
-Some assets (e.g. HDRI skyboxes) are from [Poly Haven](https://polyhaven.com/) and are licensed under CC0.
+Some assets are from [Poly Haven](https://polyhaven.com/) and are licensed under CC0.
 
 ## License
 

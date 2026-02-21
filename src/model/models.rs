@@ -1,6 +1,5 @@
 use crate::base::material::PBR;
-use crate::shaders::mipgen::Irradiance;
-use crate::shaders::sky::Env;
+use crate::shaders::mipgen::MipGen;
 use crate::{base::material::Material, shaders::light::Light};
 use anyhow::anyhow;
 use bytemuck::{Pod, Zeroable};
@@ -29,7 +28,7 @@ pub struct ObjMesh {
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
     pub elements_count: u32,
-    pub material: Option<String>,
+    pub material: Option<usize>,
 }
 #[derive(Clone, Debug)]
 pub struct MetaData {
@@ -37,10 +36,10 @@ pub struct MetaData {
     pub verticies: Vec<RapPoint3<f32>>,
     pub indicies: Vec<u32>,
     pub mesh_ranges: Vec<MeshRange>,
+    pub texture_coords: Vec<[f32;2]>,
 }
 pub struct Model {
     pub meshes: Vec<ObjMesh>,
-    pub materials: HashMap<String, Material>,
     pub _meta: MetaData,
 }
 #[derive(Clone)]
@@ -53,6 +52,9 @@ pub struct BinaryTexture {
 pub struct MeshRange {
     pub index_start: usize,
     pub index_count: usize,
+    pub global_texture_index: u32,
+    pub roughness: f32,
+    pub metallic: f32,
 }
 impl Model {
     pub fn load_model(
@@ -62,8 +64,8 @@ impl Model {
         queue: &wgpu::Queue,
         layout: &wgpu::BindGroupLayout,
         mesh_only: bool,
-        env: &Env,
-        irradiance: &Irradiance,
+        register: &mut HashMap<String, usize>,
+        pool: &mut Vec<Material>,
     ) -> anyhow::Result<Model> {
         println!("Loading {}", file);
 
@@ -114,8 +116,14 @@ impl Model {
         let mut idx_total: Vec<u32> = Vec::new();
         let mut mesh_ranges: Vec<MeshRange> = Vec::new();
         let mut meshes: Vec<ObjMesh> = Vec::new();
-        let mut materials: HashMap<String, Material> = HashMap::new();
+        let mut materials: Vec<usize> = Vec::new();
         let mut v_offset = 0u32;
+        let mut uv_total: Vec<[f32;2]> = Vec::new();
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Texture mip map encoder"),
+        });
+        let mipgen = MipGen::new(device);
 
         for mesh in docs.meshes() {
             for prim in mesh.primitives() {
@@ -161,7 +169,6 @@ impl Model {
                     (0..vertices.len() as u32).collect()
                 };
 
-                // manual fallback if export doesn't provide tangents
                 let mut tri_included = vec![0u32; vertices.len()];
 
                 for c in indices.chunks(3) {
@@ -264,22 +271,34 @@ impl Model {
                     contents: bytemuck::cast_slice(&indices),
                     usage: wgpu::BufferUsages::INDEX,
                 });
-
+                let mut global_material_id = 0;
                 if !mesh_only {
-                    let mat = Material::new(
-                        &diffuse_name,
-                        &normal_name,
-                        device,
-                        queue,
-                        layout,
-                        true,
-                        texture_pool.get(&diffuse_name).cloned(),
-                        texture_pool.get(&normal_name).cloned(),
-                        env,
-                        pbr,
-                        &irradiance,
-                    );
-                    materials.insert(diffuse_name.clone(), mat);
+                    // Materials have string handles to prevent duplication
+                    // "materialName-objectFile-vertexCount"
+                    let material_code = format!("{}-{}-{}", diffuse_name, file, vertices.len());
+                    println!("Added material: {}", material_code);
+                    if let Some(mat_index) = register.get(&material_code) {
+                        materials.push(*mat_index);
+                        global_material_id = *mat_index;
+                    } else {
+                        let mat_id = pool.len();
+                        register.insert(material_code, mat_id);
+                        pool.push(Material::new(
+                            &diffuse_name,
+                            &normal_name,
+                            device,
+                            queue,
+                            layout,
+                            true,
+                            texture_pool.get(&diffuse_name).cloned(),
+                            texture_pool.get(&normal_name).cloned(),
+                            pbr,
+                            &mipgen,
+                            &mut encoder,
+                        ));
+                        materials.push(mat_id);
+                        global_material_id = mat_id;
+                    }
                 }
 
                 // metadata
@@ -289,34 +308,45 @@ impl Model {
                         .iter()
                         .map(|v| RapPoint3::new(v.position[0], v.position[1], v.position[2])),
                 );
+                let mut texture_coords: Vec<[f32;2]> = Vec::new();
+                for v in vertices.iter() {
+                    texture_coords.push(v.texture_coords);
+                }
+                uv_total.extend(texture_coords);
                 idx_total.extend(indices.iter().map(|i| i + v_offset));
                 v_offset += vertices.len() as u32;
 
                 mesh_ranges.push(MeshRange {
                     index_start,
                     index_count: indices.len(),
+                    global_texture_index: global_material_id as u32,
+                    roughness: pbr.roughness,
+                    metallic: pbr.metallic,
                 });
-                println!("{} has {} triangles", file, indices.len()/3);
+                println!("{} has {} triangles", file, indices.len() / 3);
 
                 meshes.push(ObjMesh {
                     vertex_buffer,
                     index_buffer,
                     elements_count: indices.len() as u32,
-                    material: Some(diffuse_name),
+                    material: Some(global_material_id),
                 });
             }
         }
+
+        queue.submit(std::iter::once(encoder.finish()));
+        let _ = device.poll(wgpu::MaintainBase::Wait);
 
         let _meta = MetaData {
             _name: file.to_string(),
             verticies: v_total,
             indicies: idx_total,
             mesh_ranges,
+            texture_coords: uv_total,
         };
 
         Ok(Model {
             meshes,
-            materials,
             _meta,
         })
     }
@@ -361,9 +391,10 @@ pub trait DrawModel<'a> {
         &mut self,
         obj: &'a Object,
         instances: Range<u32>,
-        camera_bind_group: &'a wgpu::BindGroup,
+        env_binding: &'a wgpu::BindGroup,
         light_binding: &'a wgpu::BindGroup,
         shadow_map_binding: &'a wgpu::BindGroup,
+        material_pool: &'a Vec<Material>,
     );
 }
 impl<'a, 'b> DrawModel<'b> for wgpu::RenderPass<'a>
@@ -374,9 +405,10 @@ where
         &mut self,
         obj: &'b Object,
         instances: Range<u32>,
-        camera_bind_group: &'a wgpu::BindGroup,
+        env_binding: &'a wgpu::BindGroup,
         light_binding: &'a wgpu::BindGroup,
         shadow_map_binding: &'a wgpu::BindGroup,
+        material_pool: &'a Vec<Material>,
     ) {
         self.set_vertex_buffer(0, obj.model.meshes[0].vertex_buffer.slice(..));
         self.set_index_buffer(
@@ -384,19 +416,15 @@ where
             wgpu::IndexFormat::Uint32,
         );
         self.set_vertex_buffer(1, obj.instance_buffer.slice(..));
-        self.set_bind_group(1, camera_bind_group, &[]);
-        self.set_bind_group(2, light_binding, &[]);
-        self.set_bind_group(3, shadow_map_binding, &[]);
+        self.set_bind_group(1, light_binding, &[]);
+        self.set_bind_group(2, shadow_map_binding, &[]);
+        self.set_bind_group(3, env_binding, &[]);
         for mesh in &obj.model.meshes {
             self.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
             self.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             self.set_bind_group(
                 0,
-                &obj.model
-                    .materials
-                    .get(mesh.material.as_ref().unwrap())
-                    .unwrap()
-                    .bind_group,
+                &material_pool[mesh.material.unwrap()].bind_group,
                 &[],
             );
             self.draw_indexed(0..mesh.elements_count, 0, instances.to_owned());

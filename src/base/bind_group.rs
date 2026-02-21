@@ -1,5 +1,3 @@
-use crate::shaders::mipgen::Irradiance;
-
 pub struct Builder<'a> {
     entries: Vec<::wgpu::BindGroupEntry<'a>>,
     layout: Option<&'a wgpu::BindGroupLayout>,
@@ -27,10 +25,7 @@ impl<'a> Builder<'a> {
         view: &'a wgpu::TextureView,
         sampler: &'a wgpu::Sampler,
         norm_view: &'a wgpu::TextureView,
-        sky_view: &'a wgpu::TextureView,
-        sky_sampler: &'a wgpu::Sampler,
         pbr: &'a wgpu::Buffer,
-        irradiance: &'a Irradiance,
 
     ) {
         self.entries.push(wgpu::BindGroupEntry {
@@ -51,23 +46,7 @@ impl<'a> Builder<'a> {
         });
         self.entries.push(wgpu::BindGroupEntry {
             binding: self.entries.len() as u32,
-            resource: wgpu::BindingResource::TextureView(sky_view),
-        });
-        self.entries.push(wgpu::BindGroupEntry {
-            binding: self.entries.len() as u32,
-            resource: wgpu::BindingResource::Sampler(sky_sampler),
-        });
-        self.entries.push(wgpu::BindGroupEntry {
-            binding: self.entries.len() as u32,
             resource: pbr.as_entire_binding(),
-        });
-        self.entries.push(wgpu::BindGroupEntry {
-            binding: self.entries.len() as u32,
-            resource: wgpu::BindingResource::TextureView(&irradiance.cube_view),
-        });
-        self.entries.push(wgpu::BindGroupEntry {
-            binding: self.entries.len() as u32,
-            resource: wgpu::BindingResource::Sampler(&irradiance.sampler),
         });
     } /*
       pub fn add_buffer(&mut self, buffer: &'a wgpu::Buffer, offset: u64) {

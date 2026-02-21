@@ -1,17 +1,19 @@
-use bytemuck::{self, cast_slice};
-use glfw::{fail_on_errors, Action, Context, Key, Window, WindowEvent};
-use rand::{rng, Rng};
-use rapier3d::{na::Vector3 as RapVec3, prelude::RigidBodyHandle};
-use rayon::prelude::*;
 use base::{
     bind_group_layout,
     material::{Depth, HdrLoader},
     pipeline::{self, Pipeline},
 };
+use bytemuck::{self, bytes_of, cast_slice};
+use egui::TextureId;
+use egui_wgpu::ScreenDescriptor;
+use glfw::{fail_on_errors, Action, Context, Key, Window, WindowEvent};
+use rand::{rng, Rng};
+use rapier3d::{na::Vector3 as RapVec3, prelude::RigidBodyHandle};
+use rayon::prelude::*;
 use shaders::{
     light::{Light, LightInstance},
-    ray_trace::{self, BvhNode, GpuInstance, GpuMeta},
-    sky::{self, Env},
+    ray_trace::{self, BvhNode, GpuInstance},
+    sky,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -20,8 +22,8 @@ use std::{
 };
 use tokio::{self};
 use wgpu::{self, util::DeviceExt};
-mod model;
 mod base;
+mod model;
 use cgmath::{Deg, EuclideanSpace, InnerSpace, Point3, Quaternion, Rad, Rotation3, Vector3, Zero};
 use model::{
     models::{self, Vertex, VertexModel},
@@ -33,25 +35,27 @@ mod shaders;
 use bimap::BiHashMap;
 use player::{
     camera::{Camera, CameraController, CameraUniform, Jump, Proj},
-    chunks::{Chunk, ChunkSystem},
+    chunks::Chunk,
     physics::Physics,
 };
 
 use crate::{
-    base::pipeline::ColourGrading,
-    shaders::{mipgen::Irradiance, upscale::Upscaler},
+    base::{
+        material::{CubeTexture, Material},
+        pipeline::ColourGrading,
+    },
+    shaders::{
+        mipgen::Irradiance,
+        ray_trace::{DepthScene, RayTracing},
+        reflections::Probe,
+        upscale::Upscaler,
+    },
 };
 
 pub enum ColliderType {
     ConvexHull,
     TriMesh,
     Cuboid,
-}
-pub enum Layout {
-    Desert,
-    OpenArea,
-    Dark,
-    Room,
 }
 #[derive(Debug)]
 pub struct Sun {
@@ -88,28 +92,19 @@ struct RenderOrder {
     transparent_objects: Vec<String>,
     transparent_lights: Vec<String>,
 }
-struct RayTracing {
-    shadow_pipeline: Option<wgpu::ComputePipeline>,
-    is_on: bool,
-    is_on_flag: wgpu::Buffer,
-    shadow: wgpu::Texture,
-    shadow_view: wgpu::TextureView,
-    shadow_map_binding: Option<wgpu::BindGroup>,
-    shadow_map_binding_layout: wgpu::BindGroupLayout,
-    shadow_map_sampler: wgpu::Sampler,
-    chunking_system: ChunkSystem,
-
-    binding0: Option<wgpu::BindGroup>,
-    binding1: Option<wgpu::BindGroup>,
-    binding2: Option<wgpu::BindGroup>,
-    binding3: Option<wgpu::BindGroup>,
-
-    layouts: Option<[wgpu::BindGroupLayout; 4]>,
-
-    meta: GpuMeta,
-    meta_buffer: wgpu::Buffer,
-
-    upscaler: Upscaler,
+#[repr(C, align(16))]
+#[derive(Clone, Debug, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GraphicsSettings {
+    // 0: Disabled, 1: Low, 2: Medium, 3: High
+    shadows: u32,
+    reflections: u32,
+    upscale: u32,
+    reflection_pass: u32,
+}
+struct Gui {
+    context: egui::Context,
+    state: egui::RawInput,
+    renderer: egui_wgpu::Renderer,
 }
 
 struct World {
@@ -130,6 +125,7 @@ struct World {
     camera_handle: RigidBodyHandle,
     speed_multiplier: f32,
     sun: Sun,
+    spin_speed: f32,
 }
 
 struct State<'a> {
@@ -148,15 +144,24 @@ struct State<'a> {
     sky_pipeline: wgpu::RenderPipeline,
     world: World,
     render_order: RenderOrder,
-    env: Env,
     debug_bindings: Option<wgpu::BindGroup>,
     debug_pipeline: Option<wgpu::RenderPipeline>,
     ray_tracing: RayTracing,
-    irradiance: Irradiance,
+    graphics: GraphicsSettings,
+    reflections: Probe,
+    sky: CubeTexture,
+    fps: u32,
+    global_texture_register: HashMap<String, usize>,
+    global_texture_pool: Vec<Material>,
 }
 
 impl<'a> State<'a> {
-    async fn new(window: &'a mut Window, free_fly: bool) -> Self {
+    async fn new(
+        window: &'a mut Window,
+        free_fly: bool,
+        settings: GraphicsSettings,
+        world_size: f32,
+    ) -> Self {
         let size = window.get_framebuffer_size();
         let instance_descriptor = wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
@@ -172,19 +177,21 @@ impl<'a> State<'a> {
             force_fallback_adapter: false,
         };
         let adapter = instance.request_adapter(&adapter_descripter).await.unwrap();
+        let mut adapter_limits = wgpu::Limits::default();
+        adapter_limits.max_buffer_size = adapter.limits().max_buffer_size;
+        adapter_limits.max_bind_groups = 5;
+        adapter_limits.max_binding_array_elements_per_shader_stage = 128;
 
-        let mut mem_limit = wgpu::Limits::default();
-        mem_limit.max_buffer_size = adapter.limits().max_buffer_size;
         let device_desciptor = wgpu::DeviceDescriptor {
-            required_features: wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
-            required_limits: mem_limit,
+            required_features: wgpu::Features::TEXTURE_BINDING_ARRAY
+                | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+                | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
+            required_limits: adapter_limits,
             label: Some("Device"),
             memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
         };
-        let (device, queue) = adapter
-            .request_device(&device_desciptor, None)
-            .await
-            .unwrap();
+        let (device, queue) = adapter.request_device(&device_desciptor).await.unwrap();
         let surface_compatibilities = surface.get_capabilities(&adapter);
         let surface_format = surface_compatibilities
             .formats
@@ -201,7 +208,7 @@ impl<'a> State<'a> {
             present_mode: surface_compatibilities.present_modes[0],
             alpha_mode: surface_compatibilities.alpha_modes[0],
             view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: 3,
         };
         surface.configure(&device, &config);
         println!("Creating Sky");
@@ -213,7 +220,7 @@ impl<'a> State<'a> {
             contrast: 1.0,
             saturation: 1.1,
             tint: 0.0,
-            temp: 0.4,
+            temp: 0.3,
             viginette: 0.1,
             _pad0: 0.0,
             _pad1: 1.0,
@@ -223,7 +230,9 @@ impl<'a> State<'a> {
         let sky = tokio::task::spawn_blocking({
             let device = device.clone();
             let queue = queue.clone();
-            move || loader.from_equirectangular_img(&device, &queue, sky_file, "sky", 4096, Some("Sky"))
+            move || {
+                loader.from_equirectangular_img(&device, &queue, sky_file, "sky", 4096, Some("Sky"))
+            }
         });
         let material_binding_layout: wgpu::BindGroupLayout;
         {
@@ -239,7 +248,7 @@ impl<'a> State<'a> {
             cayote_time_limit: 5,
         };
         let camera = Camera {
-            position: Point3::new(0.0, 2.0, 0.0),
+            position: Point3::new(5.0, 2.0, 5.0),
             pitch: Rad(0.0),
             yaw: Rad(0.0),
             velocity: Vector3::zero(),
@@ -279,46 +288,7 @@ impl<'a> State<'a> {
             }],
             label: Some("Camera_Bind_Group"),
         });
-        let shadow_map_binding_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Shadow Map Binding"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-            });
-        let shadow_map_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("Shadow Sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
+
         let depth_texture = Depth::make_depth_texture(&device, &config, "depth_texture");
         let objects: HashMap<String, Object> = HashMap::new();
         let object_register: BiHashMap<String, u32> = BiHashMap::new();
@@ -358,10 +328,18 @@ impl<'a> State<'a> {
         println!("Sun: {:?}", &sun);
         let sky_binding_layout = sky::create_sky_layout(&device);
         let sky_binding = sky::create_binding(&device, &sky_binding_layout, &sky);
-        let env = Env {
-            view: sky.view,
-            sampler: sky.sampler,
-        };
+
+        let reflections = Probe::new(&device, irradiance, &camera_buff, &config, &settings, &sky);
+
+        let ray_tracing = RayTracing::new(
+            &device,
+            &settings,
+            world_size,
+            sky.clone(),
+            &reflections.binding_layout,
+            &config,
+        );
+
         let sky_pipeline: wgpu::RenderPipeline;
         {
             let mut builder = Pipeline::new(&device);
@@ -393,9 +371,9 @@ impl<'a> State<'a> {
             builder.set_shader_module("shader.wgsl", "vs_main", "fs_main");
             builder.set_pixel_format(wgpu::TextureFormat::Rgba16Float);
             builder.add_bind_group_layout(&material_binding_layout);
-            builder.add_bind_group_layout(&camera_binding_layout);
             builder.add_bind_group_layout(&light_layout);
-            builder.add_bind_group_layout(&shadow_map_binding_layout);
+            builder.add_bind_group_layout(&ray_tracing.shadow_map_binding_layout);
+            builder.add_bind_group_layout(&reflections.binding_layout);
             builder.set_depth_testing(true);
             builder.set_blending(wgpu::BlendState::ALPHA_BLENDING);
             render_pipeline = builder.build_pipeline("Object Render Pipeline");
@@ -403,7 +381,6 @@ impl<'a> State<'a> {
         let hdr = pipeline::HdrPipeline::new(&device, &config, fx);
         let global_light_instances: Vec<LightInstance> = Vec::new();
         let mut physics_world = Physics::new();
-        let chunking_system = ChunkSystem::new(500.0);
         let camera_handle = physics_world.create_dynamic_camera(
             RapVec3::new(camera.position.x, camera.position.y, camera.position.z),
             free_fly,
@@ -414,76 +391,10 @@ impl<'a> State<'a> {
             transparent_objects: Vec::<String>::new(),
             transparent_lights: Vec::<String>::new(),
         };
-        let is_on = true;
-        let is_on_flag: wgpu::Buffer;
-        match is_on {
-            true => {
-                is_on_flag = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("Ray Tracing Flag Buffer"),
-                    contents: bytemuck::cast_slice(&[1]),
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                });
-            }
-            false => {
-                is_on_flag = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("Ray Tracing Flag Buffer"),
-                    contents: bytemuck::cast_slice(&[0]),
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                });
-            }
-        };
-        let meta = GpuMeta {
-            half_res: [2056, 1329],
-            full_res: [4112, 2658],
-        };
-        let shadow = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Shadow Map"),
-            size: wgpu::Extent3d {
-                width: meta.half_res[0],
-                height: meta.half_res[1],
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let shadow_view = shadow.create_view(&wgpu::TextureViewDescriptor {
-            ..Default::default()
-        });
-        let meta_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Metadata buffer"),
-            contents: bytemuck::cast_slice(&[meta]),
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-        });
 
-        let upscaler = Upscaler::new(&device, meta);
+        let global_texture_register = HashMap::new();
+        let global_texture_pool = Vec::new();
 
-        let ray_tracing = RayTracing {
-            shadow_pipeline: None,
-            is_on,
-            is_on_flag,
-            shadow,
-            shadow_view,
-            shadow_map_binding: None,
-            shadow_map_binding_layout,
-            shadow_map_sampler,
-            chunking_system,
-            binding0: None,
-            binding1: None,
-            binding2: None,
-            binding3: None,
-            layouts: None,
-            meta,
-            meta_buffer,
-            upscaler,
-        };
         let world = World {
             camera,
             camera_uniform,
@@ -502,6 +413,7 @@ impl<'a> State<'a> {
             camera_handle: camera_handle.0,
             speed_multiplier: 1.0,
             sun,
+            spin_speed: 0.0,
         };
         Self {
             instance,
@@ -519,14 +431,18 @@ impl<'a> State<'a> {
             sky_pipeline,
             world,
             render_order,
-            env,
             debug_bindings: None,
             debug_pipeline: None,
             ray_tracing,
-            irradiance,
+            graphics: settings,
+            reflections,
+            sky,
+            fps: 60,
+            global_texture_register,
+            global_texture_pool,
         }
     }
-    fn render(&mut self) -> Result<(), wgpu::SurfaceError> {
+    fn render(&mut self, gui: &mut Gui, render_ui: bool) -> Result<(), wgpu::SurfaceError> {
         let camera_pos = self.world.camera.position;
         let camera_pos = Vector3::new(camera_pos.x, camera_pos.y, camera_pos.z);
         let mut ordered_objects: Vec<(String, f32)> = self
@@ -565,55 +481,31 @@ impl<'a> State<'a> {
 
         //Shadow Compute
 
-        if self.ray_tracing.is_on {
-            let shadow_width: u32 = self.ray_tracing.meta.half_res[0];
-            let shadow_height: u32 = self.ray_tracing.meta.half_res[1];
-            let mut shadow_encoder =
-                self.device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("Shadow compute"),
-                    });
-            {
-                let mut compute_pass =
-                    shadow_encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("Shadow Compute"),
-                        timestamp_writes: None,
-                    });
-                compute_pass.set_pipeline(&self.ray_tracing.shadow_pipeline.as_ref().unwrap());
-                compute_pass.set_bind_group(0, &self.ray_tracing.binding0, &[]);
-                compute_pass.set_bind_group(1, &self.ray_tracing.binding1, &[]);
-                compute_pass.set_bind_group(2, &self.ray_tracing.binding2, &[]);
-                compute_pass.set_bind_group(3, &self.ray_tracing.binding3, &[]);
-                compute_pass.dispatch_workgroups(
-                    (shadow_width + 7) / 8,
-                    (shadow_height + 7) / 8,
-                    1,
-                );
-            }
-            self.device.poll(wgpu::Maintain::WaitForSubmissionIndex(
-                self.queue.submit(Some(shadow_encoder.finish())),
-            ));
+        if self.graphics.shadows != 0 {
+            self.ray_tracing.update(
+                &self.device,
+                &self.queue,
+                &self.depth_texture,
+                &self.world,
+                &self.reflections.binding,
+            );
         }
 
-        //Upscale shadow map
-
-        self.ray_tracing.upscaler.create_bindings(
+        self.reflections.update(
             &self.device,
-            &self.ray_tracing.shadow_view,
-            &self.ray_tracing.shadow_map_sampler,
-            &self.depth_texture.view,
-            &self.depth_texture._sampler,
-            &self.ray_tracing.meta_buffer,
+            &self.queue,
+            &self.sky_pipeline,
+            &self.light_pipeline,
+            &self.render_pipeline,
+            &mut self.world,
+            &self.ray_tracing,
+            &self.render_order,
+            &self.graphics,
+            &self.global_texture_pool,
         );
-        self.ray_tracing
-            .upscaler
-            .dispatch(&self.device, &self.queue);
 
         //Render
 
-        self.device.poll(wgpu::Maintain::WaitForSubmissionIndex(
-            self.queue.submit([]),
-        ));
         let drawable = self.surface.get_current_texture()?;
         let image_view_descriptor = wgpu::TextureViewDescriptor::default();
         let image_view = drawable.texture.create_view(&image_view_descriptor);
@@ -651,7 +543,6 @@ impl<'a> State<'a> {
             timestamp_writes: None,
         };
         //render_pass
-
         {
             let mut render_pass = command_encoder.begin_render_pass(&render_pass_descriptor);
             render_pass.set_pipeline(&self.sky_pipeline);
@@ -671,9 +562,10 @@ impl<'a> State<'a> {
                 render_pass.draw_instances(
                     &obj,
                     0..obj.instances.len() as u32,
-                    &self.world.camera_bind_group,
+                    &self.reflections.binding,
                     &self.world.light_binding.as_ref().unwrap(),
                     &self.ray_tracing.shadow_map_binding.as_ref().unwrap(),
+                    &self.global_texture_pool,
                 );
             }
             use models::DrawLight;
@@ -721,24 +613,79 @@ impl<'a> State<'a> {
                 render_pass.draw_instances(
                     &obj,
                     0..obj.instances.len() as u32,
-                    &self.world.camera_bind_group,
+                    &self.reflections.binding,
                     &self.world.light_binding.as_ref().unwrap(),
                     &self.ray_tracing.shadow_map_binding.as_ref().unwrap(),
+                    &self.global_texture_pool,
                 );
-            }
-            if !self.ray_tracing.is_on {
-                render_pass.set_pipeline(&self.debug_pipeline.as_ref().unwrap());
-                render_pass.set_bind_group(0, self.debug_bindings.as_ref().unwrap(), &[]);
-                render_pass.draw(0..6, 0..1);
-            }
+            }/*
+            render_pass.set_pipeline(self.debug_pipeline.as_ref().unwrap());
+            render_pass.set_bind_group(0, self.debug_bindings.as_ref().unwrap(), &[]);
+            render_pass.draw(0..6, 0..1);*/
+        }
+        let mut gui_out: Vec<TextureId> = Vec::new();
+        let mut gui_refl: Option<u32> = None;
+        let mut gui_shadows: Option<u32> = None;
+        if render_ui {
+            let hdr_view = self.hdr.view_hdr().clone();
+            let (out, refl, shadows) = self.render_gui(&mut command_encoder, gui, &hdr_view);
+            gui_out = out;
+            gui_refl = refl;
+            gui_shadows = shadows
         }
         self.hdr.process_hdr(&mut command_encoder, &image_view);
         self.queue.submit(std::iter::once(command_encoder.finish()));
+
         drawable.present();
+        if render_ui {
+            self.clean_gui(gui, gui_out);
+        }
+        if let Some(refl) = gui_refl {
+            self.graphics.reflections = refl;
+            self.reflections = Probe::new(
+                &self.device,
+                self.reflections.irradiance.clone(),
+                &self.world.camera_buffer,
+                &self.config,
+                &self.graphics,
+                &self.sky,
+            );
+            self.ray_tracing.meta.quality.reflections = refl;
+            self.ray_tracing.meta_buffer =
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Metadata buffer"),
+                        contents: bytemuck::cast_slice(&[self.ray_tracing.meta]),
+                        usage: wgpu::BufferUsages::STORAGE
+                            | wgpu::BufferUsages::COPY_DST
+                            | wgpu::BufferUsages::COPY_SRC,
+                    });
+        }
+        if let Some(shadows) = gui_shadows {
+            self.graphics.shadows = shadows;
+            self.ray_tracing.meta.quality.shadows = shadows;
+            self.ray_tracing.meta_buffer =
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Metadata buffer"),
+                        contents: bytemuck::cast_slice(&[self.ray_tracing.meta]),
+                        usage: wgpu::BufferUsages::STORAGE
+                            | wgpu::BufferUsages::COPY_DST
+                            | wgpu::BufferUsages::COPY_SRC,
+                    });
+
+            let gfx = bytemuck::bytes_of(&self.graphics);
+            self.queue
+                .write_buffer(&self.reflections.runtime_graphics, 0, gfx);
+            self.queue
+                .write_buffer(&self.reflections.render_graphics, 0, gfx);
+
+            self.ray_tracing.upscaler = Upscaler::new(&self.device, self.ray_tracing.meta);
+            self.resize(self.window.get_size());
+        }
         Ok(())
     }
     fn resize(&mut self, new_size: (i32, i32)) {
-        println!("{:#?}",new_size);
         if new_size.0 > 0 && new_size.1 > 0 {
             self.size = new_size;
             self.config.width = new_size.0 as u32;
@@ -796,8 +743,15 @@ impl<'a> State<'a> {
                 &self.ray_tracing.shadow_map_binding_layout,
                 &self.ray_tracing.upscaler.out_texture,
                 &self.ray_tracing.upscaler.sampler,
-                &self.ray_tracing.is_on_flag,
             ));
+
+            let mut conf = self.config.clone();
+            conf.width = self.ray_tracing.meta.half_res[0];
+            conf.height = self.ray_tracing.meta.half_res[1];
+            self.ray_tracing.depth =
+                Depth::make_depth_texture(&self.device, &conf, "Depth testing");
+            self.ray_tracing.depth_test =
+                DepthScene::new(&self.device, &conf, &self.reflections.binding_layout);
         }
     }
 
@@ -865,6 +819,26 @@ impl<'a> State<'a> {
         }
         //Update Object Movement:
         //Vec<((key), position, rotation)>
+        let rust_body_handles: Vec<RigidBodyHandle> = self
+            .world
+            .objects
+            .iter()
+            .filter(|(name, _)| name.as_str() == "rust" || name.starts_with("rust_"))
+            .flat_map(|(_, obj)| obj.instances.iter().map(|inst| inst.body_handle))
+            .collect();
+        if !rust_body_handles.is_empty() {
+            let spin_speed = self.world.spin_speed;
+            let y_delta = rapier3d::na::UnitQuaternion::from_axis_angle(
+                &rapier3d::na::Vector3::y_axis(),
+                spin_speed * counter.delta,
+            );
+            for body_handle in rust_body_handles {
+                if let Some(body) = self.world.physics_world.rigid_bodies.get_mut(body_handle) {
+                    let current = body.rotation().clone();
+                    body.set_rotation(y_delta * current, true);
+                }
+            }
+        }
         let assign_chunks: Vec<(u32, u32, Vector3<f32>, Quaternion<f32>, bool)> = self
             .world
             .objects
@@ -924,11 +898,7 @@ impl<'a> State<'a> {
         for obj_id in rebuild_bvh {
             if let Some(obj_name) = self.world.object_register.get_by_right(&obj_id) {
                 if let Some(obj) = self.world.objects.get(obj_name) {
-                    let _ = BvhNode::build_bvh_for_obj(
-                        &mut self.ray_tracing.chunking_system,
-                        obj_id,
-                        obj,
-                    );
+                    let _ = BvhNode::build_bvh_for_obj(&mut self.ray_tracing, obj_id, obj);
                 }
             }
         }
@@ -980,17 +950,7 @@ impl<'a> State<'a> {
         //FPS:
         if Instant::now().duration_since(counter.last) >= Duration::from_secs(1) {
             counter.fps = counter.frames;
-            if counter.fps <= 29 && self.ray_tracing.upscaler.factor != 2 {
-                self.ray_tracing.upscaler.factor = 2;
-                self.resize(self.window.get_size());
-                println!("\nShadow map factor set to 50%\n")
-            }/* else {
-                if counter.fps >= 20 && self.ray_tracing.upscaler.factor != 1 {
-                    self.ray_tracing.upscaler.factor = 1;
-                    self.resize(self.window.get_size());
-                    println!("\nShadow map factor set to 100%\n")
-                }
-            }*/
+            self.fps = counter.frames;
             println!(
                 "FPS: {}, delta: {}, delay time: {}",
                 counter.fps,
@@ -1037,7 +997,7 @@ impl<'a> State<'a> {
 
         let instances: Vec<GpuInstance> = instances_used.iter().map(|(_, inst)| *inst).collect();
 
-        let buffers: [wgpu::Buffer; 5] = ray_trace::update_buffers(
+        let buffers: [wgpu::Buffer; 5] = self.ray_tracing.update_buffers(
             &self.device,
             &tris,
             &chunks,
@@ -1046,19 +1006,12 @@ impl<'a> State<'a> {
             &bvh_nodes,
         );
 
-        let shadow_bindings = ray_trace::create_shadow_bindings(
-            &self
-                .ray_tracing
-                .layouts
-                .as_ref()
-                .expect("Shadow map layouts have not been found"),
+        let shadow_bindings = self.ray_tracing.create_shadow_bindings(
             &self.device,
             &self.world.camera_buffer,
             &buffers[0],
             &buffers[1],
             &buffers[2],
-            &self.ray_tracing.shadow_view,
-            &self.ray_tracing.meta_buffer,
             &buffers[3],
             &self.world.light_buf,
             &buffers[4],
@@ -1084,8 +1037,8 @@ impl<'a> State<'a> {
             &self.queue,
             &self.material_binding_layout,
             false,
-            &self.env,
-            &self.irradiance,
+            &mut self.global_texture_register,
+            &mut self.global_texture_pool,
         )
         .map_err(|e| anyhow::anyhow!("Failed to load model: {}", e))
         .unwrap();
@@ -1208,7 +1161,11 @@ impl<'a> State<'a> {
         let err_str = format!("Object '{}' not added properly", id);
         let obj = self.world.objects.get(&id).expect(&err_str);
         let obj_id = (self.world.objects.len() as u32) - 1;
-        let _ = BvhNode::build_bvh_for_obj(&mut self.ray_tracing.chunking_system, obj_id, obj);
+        let _ = BvhNode::build_bvh_for_obj(&mut self.ray_tracing, obj_id, obj);
+
+        self.ray_tracing
+            .texture_view_manager
+            .update(&self.global_texture_pool, &self.device);
     }
     fn add_light(&mut self, obj_file: &str, folder: &str, light_meta: LightMeta) {
         let model = &models::Model::load_model(
@@ -1218,8 +1175,8 @@ impl<'a> State<'a> {
             &self.queue,
             &self.material_binding_layout,
             true,
-            &self.env,
-            &self.irradiance,
+            &mut self.global_texture_register,
+            &mut self.global_texture_pool,
         )
         .map_err(|e| anyhow::anyhow!("Failed to load model {:?}: {}", obj_file, e))
         .unwrap()
@@ -1316,8 +1273,8 @@ impl<'a> State<'a> {
             &self.queue,
             &self.material_binding_layout,
             true,
-            &self.env,
-            &self.irradiance,
+            &mut self.global_texture_register,
+            &mut self.global_texture_pool,
         )
         .map_err(|e| anyhow::anyhow!("Failed to load model {:?}: {}", obj_file, e))
         .unwrap()
@@ -1383,47 +1340,49 @@ impl<'a> State<'a> {
                 auto_rotate: false,
                 position: vec![Vector3::new(0.0, 0.0, 0.0)],
                 rotation: Quaternion::new(1.0, 0.0, 0.0, 0.0),
-                collider_type: ColliderType::ConvexHull,
-                dynamic: false,
-                friction: 0.2,
-                mass: 0.0,
-            },
-        );
-
-
-        self.add_obj(
-    "500k.glb",
-        "models",
-            ObjMeta {
-                name: "500k".to_string(),
-                instances_per_row: 1,
-                spacing: 2.5,
-                auto_rotate: false,
-                position: vec![Vector3::new(2.0, 3.0, 5.0)],
-                rotation: Quaternion::new(1.0, 0.0, 0.0, 0.0),
                 collider_type: ColliderType::Cuboid,
                 dynamic: false,
                 friction: 0.2,
                 mass: 0.0,
             },
         );
+        
+        self.add_obj(
+            "rust.glb",
+            "models",
+            ObjMeta {
+                name: "rust".to_string(),
+                instances_per_row: 1,
+                spacing: 0.0,
+                auto_rotate: false,
+                position: vec![Vector3::new(0.0, 0.0, 0.0)],
+                rotation: Quaternion::new(1.0, 0.0, 0.0, 0.0),
+                collider_type: ColliderType::Cuboid,
+                dynamic: false,
+                friction: 0.2,
+                mass: 0.0,
+            },
+        );/*
+        self.add_obj(
+            "shiny_metal.glb",
+            "models",
+            ObjMeta {
+                name: "shiny metal cube".to_string(),
+                instances_per_row: 1,
+                spacing: 0.0,
+                auto_rotate: false,
+                position: vec![Vector3::new(5.0, 0.0, 5.0)],
+                rotation: Quaternion::new(1.0, 0.0, 0.0, 0.0),
+                collider_type: ColliderType::Cuboid,
+                dynamic: false,
+                friction: 0.2,
+                mass: 0.0,
+            },
+        );*/
 
         if self.world.light_binding.is_none() {
             self.create_dummy_light("cube.glb", "cube");
         }
-
-        //Compute Pipeline
-        let shadow_layouts = ray_trace::create_shadow_layouts(&self.device);
-        let pipeline_layouts: [&wgpu::BindGroupLayout; 4] = [
-            &shadow_layouts[0],
-            &shadow_layouts[1],
-            &shadow_layouts[2],
-            &shadow_layouts[3],
-        ];
-
-        let shadow_pipeline =
-            ray_trace::create_compute_shadow_pipeline(&self.device, &pipeline_layouts);
-        self.ray_tracing.shadow_pipeline = Some(shadow_pipeline);
 
         let (_chunks_used, instance_register, mut instances_used) = {
             self.ray_tracing.chunking_system.construct_chunk_instances(
@@ -1451,7 +1410,7 @@ impl<'a> State<'a> {
 
         let (bvh_nodes, tris) = self.ray_tracing.chunking_system.collect_bvh(instances_used);
 
-        let buffers: [wgpu::Buffer; 5] = ray_trace::update_buffers(
+        let buffers: [wgpu::Buffer; 5] = self.ray_tracing.update_buffers(
             &self.device,
             &tris,
             &chunks,
@@ -1460,26 +1419,16 @@ impl<'a> State<'a> {
             &bvh_nodes,
         );
 
-        let shadow_bindings = ray_trace::create_shadow_bindings(
-            &shadow_layouts,
+        self.ray_tracing.create_shadow_bindings(
             &self.device,
             &self.world.camera_buffer,
             &buffers[0],
             &buffers[1],
             &buffers[2],
-            &self.ray_tracing.shadow_view,
-            &self.ray_tracing.meta_buffer,
             &buffers[3],
             &self.world.light_buf,
             &buffers[4],
         );
-
-        self.ray_tracing.binding0 = Some(shadow_bindings[0].to_owned());
-        self.ray_tracing.binding1 = Some(shadow_bindings[1].to_owned());
-        self.ray_tracing.binding2 = Some(shadow_bindings[2].to_owned());
-        self.ray_tracing.binding3 = Some(shadow_bindings[3].to_owned());
-
-        self.ray_tracing.layouts = Some(shadow_layouts.to_owned());
 
         //Debug
         let (debug_layout, debug_binding) = ray_trace::create_display_binding(
@@ -1495,10 +1444,170 @@ impl<'a> State<'a> {
             &self.ray_tracing.shadow_map_binding_layout,
             &self.ray_tracing.shadow,
             &self.ray_tracing.shadow_map_sampler,
-            &self.ray_tracing.is_on_flag,
         ));
     }
+    pub fn render_gui(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        gui: &mut Gui,
+        view: &wgpu::TextureView,
+    ) -> (Vec<TextureId>, Option<u32>, Option<u32>) {
+        let window_size = self.window.get_size();
+        let pixels_per_point = self.window.get_content_scale().0;
+
+        gui.state.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(window_size.0 as f32, window_size.1 as f32),
+        ));
+        if let Some(viewport) = gui.state.viewports.get_mut(&egui::ViewportId::ROOT) {
+            viewport.native_pixels_per_point = Some(pixels_per_point);
+        }
+        let mut new_reflections: Option<u32> = None;
+        let mut new_shadows: Option<u32> = None;
+        let full_output = gui.context.run(gui.state.take(), |ctx| {
+            egui::Window::new("Debug UI").show(ctx, |ui| {
+                let mut refl_level: f32 = self.graphics.reflections as f32;
+                let response = ui.add(
+                    egui::Slider::new(&mut refl_level, 0.0..=3.0)
+                        .integer()
+                        .text("Reflection quality"),
+                );
+                if response.changed() {
+                    let refl = refl_level.clamp(0.0, 3.0) as u32;
+                    new_reflections = Some(refl);
+                }
+
+                let mut shadow_level: f32 = self.graphics.shadows as f32;
+                let response = ui.add(
+                    egui::Slider::new(&mut shadow_level, 0.0..=3.0)
+                        .integer()
+                        .text("Ray Tracing quality"),
+                );
+                if response.changed() {
+                    let shadows = shadow_level.clamp(0.0, 3.0) as u32;
+                    new_shadows = Some(shadows);
+                }
+                ui.label("");
+                ui.label(format!("FPS: {}", self.fps));
+                ui.label("");
+                ui.label("Key Binds:");
+                ui.label("Tab: Change cursor visibility");
+                ui.label("1: Create cube below camera");
+                ui.label("2: Create light at camera");
+                ui.label("3: Create metal cube in front of camera");
+                ui.label("8: Lower FOV");
+                ui.label("9: Increase FOV");
+                ui.label("0: Reset FOV");
+                ui.label("-: Slow down game time");
+                ui.label("=: Quicken game time");
+                ui.label("Escape: Quit");
+                ui.label("u: Toggle GUI");
+                ui.label("");
+
+                let mut update_buffer: bool = false;
+                let mut a: f32 = self.hdr.fx_uniform.contrast as f32;
+                let response = ui.add(egui::Slider::new(&mut a, 0.5..=1.5).text("Contrast"));
+                if response.changed() {
+                    self.hdr.fx_uniform.contrast = a;
+                    update_buffer = true;
+                }
+
+                let mut a: f32 = self.hdr.fx_uniform.exposure as f32;
+                let response = ui.add(egui::Slider::new(&mut a, 0.0..=3.0).text("Exposure"));
+                if response.changed() {
+                    self.hdr.fx_uniform.exposure = a;
+                    update_buffer = true;
+                }
+
+                let mut a: f32 = self.hdr.fx_uniform.saturation as f32;
+                let response = ui.add(egui::Slider::new(&mut a, 0.0..=2.0).text("Saturation"));
+                if response.changed() {
+                    self.hdr.fx_uniform.saturation = a;
+                    update_buffer = true;
+                }
+
+                let mut a: f32 = self.hdr.fx_uniform.tint as f32;
+                let response = ui.add(egui::Slider::new(&mut a, -1.0..=1.0).text("Tint"));
+                if response.changed() {
+                    self.hdr.fx_uniform.tint = a;
+                    update_buffer = true;
+                }
+
+                let mut a: f32 = self.hdr.fx_uniform.temp as f32;
+                let response = ui.add(egui::Slider::new(&mut a, -1.0..=1.0).text("Temperature"));
+                if response.changed() {
+                    self.hdr.fx_uniform.temp = a;
+                    update_buffer = true;
+                }
+
+                let mut a: f32 = self.hdr.fx_uniform.viginette as f32;
+                let response = ui.add(egui::Slider::new(&mut a, 0.0..=0.75).text("Viginette"));
+                if response.changed() {
+                    self.hdr.fx_uniform.viginette = a;
+                    update_buffer = true;
+                }
+
+                if update_buffer {
+                    self.queue
+                        .write_buffer(&self.hdr.fx, 0, bytes_of(&self.hdr.fx_uniform));
+                }
+
+                let mut b: f32 = self.world.spin_speed;
+                let response = ui.add(egui::Slider::new(&mut b, -5.0..=5.0).text("Spin Speed"));
+                if response.changed() {
+                    self.world.spin_speed = b;
+                }
+            });
+        });
+        let paint_jobs = gui.context.tessellate(full_output.shapes, pixels_per_point);
+        let screen_desc = ScreenDescriptor {
+            size_in_pixels: [
+                (window_size.0 as f32 * pixels_per_point) as u32,
+                (window_size.1 as f32 * pixels_per_point) as u32,
+            ],
+            pixels_per_point,
+        };
+        for (id, image_delta) in &full_output.textures_delta.set {
+            gui.renderer
+                .update_texture(&self.device, &self.queue, *id, image_delta);
+        }
+        gui.renderer.update_buffers(
+            &self.device,
+            &self.queue,
+            encoder,
+            &paint_jobs,
+            &screen_desc,
+        );
+        let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("egui pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+        });
+
+        let mut rpass = rpass.forget_lifetime();
+        gui.renderer.render(&mut rpass, &paint_jobs, &screen_desc);
+        (
+            full_output.textures_delta.free,
+            new_reflections,
+            new_shadows,
+        )
+    }
+    pub fn clean_gui(&self, gui: &mut Gui, out: Vec<TextureId>) {
+        for id in &out {
+            gui.renderer.free_texture(id);
+        }
+    }
 }
+
 fn print_key_binds() {
     println!("");
     println!("Key Binds:");
@@ -1531,18 +1640,56 @@ struct FPS {
 }
 #[tokio::main]
 async fn main() {
-    let target_fps: u32 = 60;
+    let target_fps: u32 = 120;
 
     const FREE_FLY: bool = true;
 
-    let mut glfw = glfw::init(fail_on_errors!()).unwrap();
-    let (mut window, events) = glfw
-        .create_window(4112, 2658, "Ray Tracing", glfw::WindowMode::Windowed)
-        .unwrap();
+    let mut render_ui = true;
+
+    let gs = GraphicsSettings {
+        shadows: 3,
+        reflections: 3,
+        upscale: 3,
+        reflection_pass: 0,
+    };
+
+    const WORLD_SIZE: f32 = 200.0;
+
+    let mut glfw_handle = glfw::init(fail_on_errors!()).unwrap();
+
+    let (mut window, events) = glfw_handle.with_primary_monitor(|glfw, monitor_opt| {
+        let monitor = monitor_opt.expect("No primary monitor found");
+        //let video_mode = monitor.get_video_mode().expect("Failed to get video mode");
+
+        glfw.create_window(
+            1920,
+            1080,
+            "Game",
+            glfw::WindowMode::FullScreen(monitor),
+        )
+        .expect("Failed to create GLFW window.")
+    });
+
     window.set_key_polling(true);
+    window.set_mouse_button_polling(true);
+    window.set_cursor_pos_polling(true);
     window.set_framebuffer_size_polling(true);
     print_key_binds();
-    let mut state = State::new(&mut window, FREE_FLY).await;
+    let mut state = State::new(&mut window, FREE_FLY, gs, WORLD_SIZE).await;
+
+    let context = egui::Context::default();
+    let renderer = egui_wgpu::Renderer::new(
+        &state.device,
+        wgpu::TextureFormat::Rgba16Float,
+        None,
+        1,
+        false,
+    );
+    let mut gui = Gui {
+        context,
+        state: egui::RawInput::default(),
+        renderer,
+    };
 
     let mut final_pos: String = String::new();
     let mut final_lights = String::new();
@@ -1564,9 +1711,30 @@ async fn main() {
 
     while !state.window.should_close() {
         let now = Instant::now();
-        glfw.poll_events();
+        glfw_handle.poll_events();
         for (_, event) in glfw::flush_messages(&events) {
             match event {
+                WindowEvent::MouseButton(_, action, _) => {
+                    println!("clicked");
+                    if render_ui {
+                        let pressed = action == glfw::Action::Press;
+
+                        let cursor_pos = state.window.get_cursor_pos();
+                        gui.state.events.push(egui::Event::PointerButton {
+                            pos: egui::pos2(cursor_pos.0 as f32, cursor_pos.1 as f32),
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::default(),
+                        });
+                    }
+                }
+                WindowEvent::CursorPos(x, y) => {
+                    if render_ui {
+                        gui.state
+                            .events
+                            .push(egui::Event::PointerMoved(egui::pos2(x as f32, y as f32)));
+                    }
+                }
                 WindowEvent::Key(Key::Tab, _, Action::Press, _) => {
                     match state.window.get_cursor_mode() {
                         glfw::CursorMode::Normal => {
@@ -1575,7 +1743,7 @@ async fn main() {
                         _ => state.window.set_cursor_mode(glfw::CursorMode::Normal),
                     }
                 }
-                WindowEvent::Key(key, _, _, _) => match key {
+                WindowEvent::Key(key, _, action, _) => match key {
                     Key::Num8 => {
                         if Instant::now().duration_since(last_option_click)
                             >= Duration::from_millis(400)
@@ -1662,9 +1830,9 @@ async fn main() {
                                         state.world.camera.position.y,
                                         state.world.camera.position.z,
                                     )],
-                                    color: vec![Vector3::new(1.0,1.0,1.0)],
+                                    color: vec![Vector3::new(10.0, 10.0, 10.0)],
                                     strength: 100.0,
-                                    transparency: 0.0,
+                                    transparency: 1.0,
                                 },
                             );
                             let position = format!(
@@ -1678,6 +1846,44 @@ async fn main() {
                                 state.world.camera.position.z
                             );
                             final_lights += &position;
+                            last_option_click = Instant::now();
+                        }
+                    }
+                    Key::Num3 => {
+                        if Instant::now().duration_since(last_option_click)
+                            >= Duration::from_millis(400)
+                        {
+                            state.add_obj(
+                                "shiny_metal.glb",
+                                "models",
+                                ObjMeta {
+                                    name: "extra_shiny_cube".to_string(),
+                                    instances_per_row: 1,
+                                    spacing: 0.0,
+                                    auto_rotate: false,
+                                    position: vec![Vector3::new(
+                                        state.world.camera.position.x,
+                                        state.world.camera.position.y - 2.0,
+                                        state.world.camera.position.z + 3.0,
+                                    )],
+                                    rotation: Quaternion::new(1.0, 0.0, 0.0, 0.0),
+                                    collider_type: ColliderType::ConvexHull,
+                                    dynamic: false,
+                                    friction: 0.5,
+                                    mass: 80.0,
+                                },
+                            );
+                            let position = format!(
+                                "Vector3::new(
+                                    {},
+                                    {},
+                                    {},
+                                ),",
+                                state.world.camera.position.x,
+                                state.world.camera.position.y - 5.0,
+                                state.world.camera.position.z
+                            );
+                            final_pos += &position;
                             last_option_click = Instant::now();
                         }
                     }
@@ -1739,42 +1945,16 @@ async fn main() {
                             last_option_click = Instant::now();
                         }
                     }
-                    Key::R => {
+                    Key::U => {
                         if Instant::now().duration_since(last_option_click)
-                            >= Duration::from_millis(500)
+                            >= Duration::from_millis(1000)
+                            && (action == Action::Press)
                         {
-                            let is_on_flag: wgpu::Buffer;
-                            if state.ray_tracing.is_on {
-                                state.ray_tracing.is_on = false;
-                                is_on_flag = state.device.create_buffer_init(
-                                    &wgpu::util::BufferInitDescriptor {
-                                        label: Some("Ray Tracing Flag Buffer"),
-                                        contents: bytemuck::cast_slice(&[0]),
-                                        usage: wgpu::BufferUsages::UNIFORM
-                                            | wgpu::BufferUsages::COPY_DST,
-                                    },
-                                );
+                            if render_ui {
+                                render_ui = false;
                             } else {
-                                state.ray_tracing.is_on = true;
-                                is_on_flag = state.device.create_buffer_init(
-                                    &wgpu::util::BufferInitDescriptor {
-                                        label: Some("Ray Tracing Flag Buffer"),
-                                        contents: bytemuck::cast_slice(&[1]),
-                                        usage: wgpu::BufferUsages::UNIFORM
-                                            | wgpu::BufferUsages::COPY_DST,
-                                    },
-                                );
+                                render_ui = true;
                             }
-                            state.ray_tracing.is_on_flag = is_on_flag;
-                            state.ray_tracing.shadow_map_binding =
-                                Some(ray_trace::create_shadow_map_binding(
-                                    &state.device,
-                                    &state.ray_tracing.shadow_map_binding_layout,
-                                    &state.ray_tracing.shadow,
-                                    &state.ray_tracing.shadow_map_sampler,
-                                    &state.ray_tracing.is_on_flag,
-                                ));
-                            last_option_click = Instant::now();
                         }
                     }
                     _ => {}
@@ -1790,10 +1970,9 @@ async fn main() {
         state.update(&mut count);
         if state.world.camera.position.y < -20.0 {
             println!("Cube positions: {}", final_pos);
-            println!("You DIED!");
             state.window.set_should_close(true);
         }
-        match state.render() {
+        match state.render(&mut gui, render_ui) {
             Ok(_) => {}
             Err(wgpu::SurfaceError::Lost) => state.update_surface(),
             Err(e) => eprintln!("{:?}", e),

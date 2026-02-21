@@ -1,6 +1,13 @@
+struct Graphics {
+    shadows: u32,
+    reflections: u32,
+    upscale: u32,
+    pad0: u32,
+}
 struct Meta {
     half_res: vec2<u32>,
     full_res: vec2<u32>,
+    quality: Graphics,
 }
 @group(0) @binding(0) var low_res: texture_storage_2d<rgba16float, read>;
 @group(0) @binding(1) var low_res_sampler: sampler;
@@ -15,7 +22,6 @@ fn guassian(x: f32, sigma: f32) -> f32 {
     return exp(-0.5 * (x*x)/(sigma));
 }
 
-
 @compute @workgroup_size(8,8)
 fn upscale(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= meta_data.full_res.x || id.y >= meta_data.full_res.y) {
@@ -27,12 +33,11 @@ fn upscale(@builtin(global_invocation_id) id: vec3<u32>) {
     let half_coord = vec2<i32>(i32(id.x) / FACTOR, i32(id.y) / FACTOR);
 
     let pixel = textureLoad(low_res, half_coord);
-    var sample_dist = pixel.g*2.0;
 
-    let S = pow(2.0+sample_dist, 2.0);
-    let R = pow(0.01, 2.0);
+    let S = pow(3.0, 2.0);
+    let R = pow(0.05, 2.0);
 
-    let r: i32 = 4;
+    let r: i32 = 2*i32(meta_data.quality.upscale);
 
 
     let full_res_f32 = vec2<f32>(
@@ -57,7 +62,7 @@ fn upscale(@builtin(global_invocation_id) id: vec3<u32>) {
             let offset = vec2<i32>(x, y);
             let sample_loc = clamp(half_coord + offset, vec2<i32>(0,0), half_max);
 
-            let half_sample = textureLoad(low_res, sample_loc).r;
+            let half_sample = textureLoad(low_res, sample_loc).a;
 
             let screen_dist = length(vec2<f32>(f32(x), f32(y)));
 
@@ -78,7 +83,6 @@ fn upscale(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     let out = total / max(weight_total, 1e-5);
-
-    textureStore(high_res, int_id, vec4<f32>(out, out, out, 1.0));
+    textureStore(high_res, int_id, vec4<f32>(pixel.rgb, out));
     return;
 }

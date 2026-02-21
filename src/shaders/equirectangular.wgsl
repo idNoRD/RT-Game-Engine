@@ -70,5 +70,5 @@ fn compute_equirect_to_cubemap(@builtin(global_invocation_id) gid: vec3<u32>,) {
     let eq_pixel = vec2<i32>(eq_uv * vec2<f32>(textureDimensions(src)));
     var sample = textureLoad(src, eq_pixel, 0);
 
-    textureStore(dst, vec2<i32>(gid.xy), i32(gid.z), sample);
+    textureStore(dst, vec2<i32>(gid.xy), i32(gid.z), sample); //vec4(face.f,1.0)
 }

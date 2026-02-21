@@ -1,15 +1,12 @@
 use crate::base::material::CubeTexture;
-pub struct Env {
-    pub view: wgpu::TextureView,
-    pub sampler: wgpu::Sampler,
-}
+
 pub fn create_binding(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     cube_texture: &CubeTexture,
 ) -> wgpu::BindGroup {
     let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("Enviroment_Layout"),
+        label: Some("Enviroment binding"),
         layout: &layout,
         entries: &[
             wgpu::BindGroupEntry {
@@ -30,7 +27,7 @@ pub fn create_sky_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         entries: &[
             wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Float { filterable: true },
                     view_dimension: wgpu::TextureViewDimension::Cube,
@@ -40,7 +37,7 @@ pub fn create_sky_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             },
             wgpu::BindGroupLayoutEntry {
                 binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },

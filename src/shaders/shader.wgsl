@@ -9,19 +9,7 @@ struct PBR {
 @group(0) @binding(1) var texture_sampler: sampler;
 @group(0) @binding(2) var norm_texture: texture_2d<f32>;
 @group(0) @binding(3) var norm_sampler: sampler;
-@group(0) @binding(4) var env: texture_cube<f32>;
-@group(0) @binding(5) var env_sampler: sampler;
-@group(0) @binding(6) var<uniform> pbr: PBR;
-@group(0) @binding(7) var irradiance: texture_cube<f32>;
-@group(0) @binding(8) var irradiance_sampler: sampler;
-struct CameraUniform {
-    view_proj: mat4x4<f32>,
-    view_pos: vec4<f32>,
-    view: mat4x4<f32>,
-    inv_proj: mat4x4<f32>,
-    inv_view: mat4x4<f32>,
-};
-@group(1) @binding(0) var<uniform> camera: CameraUniform;
+@group(0) @binding(4) var<uniform> pbr: PBR;
 
 struct Light {
     position: vec3<f32>,
@@ -32,12 +20,32 @@ struct Light {
 struct LightStorage {
     lights: array<Light>,
 }
-@group(2) @binding(0)
+@group(1) @binding(0)
 var<storage, read> light_static_storage: LightStorage;
 
-@group(3) @binding(0) var<uniform> is_on_flag: u32;
-@group(3) @binding(1) var shadow_map: texture_2d<f32>;
-@group(3) @binding(2) var shadow_sampler: sampler;
+@group(2) @binding(0) var shadow_map: texture_2d<f32>;
+@group(2) @binding(1) var shadow_sampler: sampler;
+
+struct CameraUniform {
+    view_proj: mat4x4<f32>,
+    view_pos: vec4<f32>,
+    view: mat4x4<f32>,
+    inv_proj: mat4x4<f32>,
+    inv_view: mat4x4<f32>,
+};
+struct Graphics {
+    shadows: u32,
+    reflections: u32,
+    upscale: u32,
+    reflection_pass: u32,
+};
+@group(3) @binding(0) var env: texture_cube<f32>;
+@group(3) @binding(1) var irradiance: texture_cube<f32>;
+@group(3) @binding(2) var sky: texture_cube<f32>;
+@group(3) @binding(3) var env_sampler: sampler;
+@group(3) @binding(4) var<uniform> camera: CameraUniform;
+@group(3) @binding(5) var<uniform> graphics: Graphics;
+
 
 struct Vertex {
     @location(0) position: vec3<f32>,
@@ -152,15 +160,15 @@ fn fs_main(in: VertexPayload) -> @location(0) vec4<f32> {
         in.tangent_matrix_col1,
         in.tangent_matrix_col2,
     );
-    let object_colour: vec3<f32> = textureSample(texture, texture_sampler, in.texCoord).rgb;
+    let object_colour: vec3<f32> = textureSampleLevel(texture, texture_sampler, in.texCoord,0.0).rgb;
 
-    let normal_strength = 1.0;
     let normal_dist = abs(length(in.world_view_position-in.world_position));
 
-    let object_normal: vec3<f32> = textureSample(norm_texture, norm_sampler, in.texCoord).xyz;
-    let tangent_normal = normalise(object_normal * 2.0 - 1.0);
+    let object_normal: vec3<f32> = textureSampleLevel(norm_texture, norm_sampler, in.texCoord, 0.0).xyz;
+    var tangent_normal = normalise(object_normal * 2.0 - 1.0);
+    tangent_normal = normalize(mix(vec3f(0.0, 0.0, 1.0), tangent_normal, 0.75));
 
-    let world_normal = mix(in.world_normal, normalise(TBN * tangent_normal), normal_strength);
+    let world_normal = normalise(TBN * tangent_normal);
 
     let view_dir = normalise(in.world_view_position - in.world_position);
 
@@ -169,10 +177,17 @@ fn fs_main(in: VertexPayload) -> @location(0) vec4<f32> {
     var max_attenuation = 0.0;
 
     var shadow_sample = 1.0;
-    if (is_on_flag==1u) {
+    var rt_col = vec3<f32>(0.0);
+    
+    if (graphics.shadows!=0u) {
         let proj_coords = camera.view_proj*vec4<f32>(in.world_position,1.0);
-        let sm_coords = proj_coords.xy / proj_coords.w * 0.5 + 0.5;
-        shadow_sample = textureSample(shadow_map, shadow_sampler, sm_coords).r; 
+        let ndc = proj_coords.xy / proj_coords.w;
+        let sm_coords = vec2<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5);
+        let sampled_pixel = textureSample(shadow_map, shadow_sampler, sm_coords);
+        shadow_sample = sampled_pixel.a;
+        if (graphics.reflections==3u) {
+            rt_col = sampled_pixel.rgb;
+        }
     }
     
     let a_strength = 0.1;
@@ -223,15 +238,32 @@ fn fs_main(in: VertexPayload) -> @location(0) vec4<f32> {
         }
     }
 
-    let world_reflect = reflect(-view_dir, world_normal);
-
-    let mip = roughness * (max(f32(textureNumLevels(env)-1),0.0));
-    var reflection = (textureSampleLevel(env, env_sampler, world_reflect, mip).rgb);
+    let sky_mip = roughness * (max(f32(textureNumLevels(sky)-1),0.0));
+    let env_mip = roughness * (max(f32(textureNumLevels(env)-1),0.0));
+    
+    let world_reflect: vec3<f32> = reflect(-view_dir, world_normal);
+    let probe_reflect: vec3<f32> = vec3<f32>(world_reflect.x, -world_reflect.y, world_reflect.z);
+    var reflection: vec3<f32>; 
+    if (graphics.reflections==0u) || (graphics.reflection_pass==1u) {
+        reflection = textureSampleLevel(sky, env_sampler, world_reflect, sky_mip).rgb;
+    } else {
+        if (graphics.reflections==3u) {
+            reflection = rt_col;
+        } else {
+            reflection = textureSampleLevel(env, env_sampler, probe_reflect, env_mip).rgb;
+        }
+    }
     
     let F = fresnel_schlick(max(dot(world_normal, view_dir), 0.0), F0);
     
-    let irrad = textureSample(irradiance, irradiance_sampler, world_normal).rgb;
-    let diffuse_ibl = irrad * 1.5 * object_colour / PI;
+    let probe_normal = vec3<f32>(world_normal.x, -world_normal.y, world_normal.z);
+    let irrad_lookup = select(world_normal, probe_normal, graphics.reflections != 0u);
+    let irrad = select(
+        vec3<f32>(0.0),
+        textureSample(irradiance, env_sampler, irrad_lookup).rgb,
+        graphics.reflection_pass == 0u
+    );
+    let diffuse_ibl = irrad *1.5 * object_colour / PI;
 
     let diffuse_term = diffuse_ibl * (1.0 - metallic);
 

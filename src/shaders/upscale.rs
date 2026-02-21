@@ -30,7 +30,7 @@ impl Upscaler {
                     wgpu::BindGroupLayoutEntry {
                         binding: 1,
                         visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
                         count: None,
                     },
                     wgpu::BindGroupLayoutEntry {
@@ -117,10 +117,20 @@ impl Upscaler {
             label: Some("Shadow Sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
+        let fact: u32;
+        match meta.quality.shadows {
+            0 => fact = 2,
+            1 => fact = 4,
+            2 => fact = 2,
+            3 => fact = 1,
+            _ => fact = 8
+        }
+
         return Self {
             pipeline,
             bind_group_layouts: layouts.map(|f| f.clone()),
@@ -129,7 +139,7 @@ impl Upscaler {
             out_texture,
             out,
             sampler,
-            factor: 2,
+            factor: fact,
         };
     }
     pub fn create_upscaled_texture(&mut self, device: &wgpu::Device, meta: GpuMeta) {
@@ -233,7 +243,7 @@ impl Upscaler {
             compute_pass.set_bind_group(2, &bindings[2], &[]);
             compute_pass.dispatch_workgroups(gx, gy, 1);
         }
-        device.poll(wgpu::Maintain::WaitForSubmissionIndex(
+        let _ = device.poll(wgpu::MaintainBase::WaitForSubmissionIndex(
             queue.submit(Some(encoder.finish())),
         ));
     }

@@ -9,13 +9,15 @@ bimap = "0.6.3"
 bytemuck = { version = "1.20.0", features = ["derive"] }
 byteorder = "1.5.0"
 cgmath = "0.18.0"
+egui = "0.32.3"
+egui-wgpu = "0.32.3"
 half = "2.4.1"
 image = "0.25.5"
 rand = "0.9.2"
 rapier3d = "0.23.1"
 rayon = "1.10.0"
 tokio  = { version = "1.41.1", features = ["full"] }
-wgpu = "24.0.1"
+wgpu = "25.0.2"
 [dependencies.glfw]
 version = "0.59.0"
  
@@ -25,4 +27,5 @@ features = ["extras", "names", "import"]
 
 [package.metadata.bundle]
 name = "Game"
+icon = ["src/img/rdr2.icns"]
 resources = ["src/img", "src/model"]

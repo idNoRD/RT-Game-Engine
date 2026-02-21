@@ -10,11 +10,11 @@ struct VSOut {
 fn vs_main(@builtin(vertex_index) idx: u32) -> VSOut {
     var positions = array<vec2<f32>, 6>(
         vec2<f32>(-1.0, -1.0),
-        vec2<f32>(-0.5, -1.0),
-        vec2<f32>(-1.0, -0.5),
-        vec2<f32>(-1.0, -0.5),
-        vec2<f32>(-0.5, -1.0),
-        vec2<f32>(-0.5, -0.5),
+        vec2<f32>(1.0, -1.0),
+        vec2<f32>(-1.0, 1.0),
+        vec2<f32>(-1.0, 1.0),
+        vec2<f32>(1.0, -1.0),
+        vec2<f32>(1.0,1.0),
     );
     var uvs = array<vec2<f32>, 6>(
         vec2<f32>(0.0, 0.0),
@@ -32,6 +32,7 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VSOut {
 
 @fragment
 fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
-    let color = textureSample(shadow_tex, shadow_sampler, in.uv).rgb;
-    return vec4<f32>(color,1.0);
+    let uv = vec2<f32>(in.uv.x, 1.0 - in.uv.y);
+    let color = textureSample(shadow_tex, shadow_sampler, uv);
+    return vec4<f32>(color.a, color.a, color.a, 1.0);
 }

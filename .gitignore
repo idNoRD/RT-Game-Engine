@@ -1,4 +1,3 @@
-
 debug/
 target/
 
@@ -21,7 +20,3 @@ target/
 .vscode/
 
 *.icns
-src/model/sky/partial_cloud.hdr
-src/model/sky/sky.hdr
-src/model/models/500k.glb
-src/model/models/2m.glb

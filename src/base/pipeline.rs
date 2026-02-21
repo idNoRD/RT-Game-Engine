@@ -1,5 +1,5 @@
 use super::material::Depth;
-use crate::{model::object::RawInstance, base::material::Material};
+use crate::{base::material::Material, model::object::RawInstance};
 use bytemuck::bytes_of;
 use wgpu::{util::DeviceExt, DepthStencilState};
 
@@ -65,6 +65,7 @@ impl<'a> Pipeline<'a> {
             "hdr.wgsl" => include_str!("../shaders/hdr.wgsl"),
             "sky.wgsl" => include_str!("../shaders/sky.wgsl"),
             "debug.wgsl" => include_str!("../shaders/debug.wgsl"),
+            "cheap.wgsl" => include_str!("../shaders/cheap.wgsl"),
             _ => panic!("Unknown shader filename: {}", self.shader_filename),
         };
         let shader = wgpu::ShaderModuleDescriptor {
@@ -103,7 +104,7 @@ impl<'a> Pipeline<'a> {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 strip_index_format: None,
                 front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
+                cull_mode: Some(wgpu::Face::Back),
                 polygon_mode: wgpu::PolygonMode::Fill,
                 unclipped_depth: false,
                 conservative: false,
@@ -181,6 +182,7 @@ pub struct HdrPipeline {
     pub width: u32,
     pub height: u32,
     pub layout: wgpu::BindGroupLayout,
+    pub fx_uniform: ColourGrading,
     pub fx: wgpu::Buffer,
 }
 impl HdrPipeline {
@@ -232,9 +234,9 @@ impl HdrPipeline {
             ],
         });
         let fx_buff = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Filmic effects"),
+            label: Some("Colour effects"),
             contents: bytes_of(&fx),
-            usage: wgpu::BufferUsages::UNIFORM,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Hdr::binding"),
@@ -296,6 +298,7 @@ impl HdrPipeline {
             view,
             width,
             height,
+            fx_uniform: fx,
             fx: fx_buff,
         }
     }
