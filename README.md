@@ -97,7 +97,7 @@ Reflections for **Low** and **Medium** use a reflection probe.
 - Prone to parallax errors due to the **lack of depth**
 - **Not World Space**; can only reflect onto **objects visible from the camera's position**
 
-![Probe example 1](docs/media/probe0.png)
+![Probe example 1](docs/media/probe0.PNG)
 
 ---
 
@@ -126,7 +126,6 @@ Ray Tracing can be used for Reflections
 
 ![Example image0](docs/media/rt_full.png)
 ![Example image1](docs/media/rt.png)
-![Example image2](docs/media/rt_reflections.png)
 
 ---
 
