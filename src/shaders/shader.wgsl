@@ -184,9 +184,9 @@ fn fs_main(in: VertexPayload) -> @location(0) vec4<f32> {
         let ndc = proj_coords.xy / proj_coords.w;
         let sm_coords = vec2<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5);
         let sampled_pixel = textureSample(shadow_map, shadow_sampler, sm_coords);
-        shadow_sample = sampled_pixel.a;
+        shadow_sample = clamp(sampled_pixel.a, 0.0, 1.0);
         if (graphics.reflections==3u) {
-            rt_col = sampled_pixel.rgb;
+            rt_col = clamp(sampled_pixel.rgb, vec3<f32>(0.0), vec3<f32>(64.0));
         }
     }
     

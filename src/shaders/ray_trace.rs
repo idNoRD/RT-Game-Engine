@@ -621,13 +621,10 @@ impl RayTracing {
         self.upscaler.create_bindings(
             &device,
             &self.shadow_view,
-            &self.shadow_map_sampler,
             &depth.view,
-            &depth._sampler,
             &self.meta_buffer,
         );
         self.upscaler.dispatch(&device, &queue);
-        let _ = device.poll(wgpu::MaintainBase::WaitForSubmissionIndex(queue.submit([])));
     }
 }
 

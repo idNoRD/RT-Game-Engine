@@ -9,7 +9,8 @@ struct Face {
 
 @compute @workgroup_size(16,16,1)
 fn compute_equirect_to_cubemap(@builtin(global_invocation_id) gid: vec3<u32>,) {
-    if gid.x >= u32(textureDimensions(dst).x) {
+    let dst_dims = textureDimensions(dst);
+    if gid.x >= dst_dims.x || gid.y >= dst_dims.y || gid.z >= 6u {
         return;
     }
     var Faces: array<Face,6> = array(
@@ -50,24 +51,29 @@ fn compute_equirect_to_cubemap(@builtin(global_invocation_id) gid: vec3<u32>,) {
             vec3(-1.0, 0.0, 0.0),
         ),
     );
-    let dimensions = vec2<f32>(textureDimensions(dst));
+    let dimensions = vec2<f32>(dst_dims.xy);
     let uv = vec2<f32>(
-        f32(gid.x) / dimensions.x * 2.0 - 1.0,
-        (1.0 - f32(gid.y) / dimensions.y) * 2.0 - 1.0
+        (f32(gid.x) + 0.5) / dimensions.x * 2.0 - 1.0,
+        (1.0 - (f32(gid.y) + 0.5) / dimensions.y) * 2.0 - 1.0
     );
 
     let face = Faces[gid.z];
     let sphere = normalize(face.f+face.r*uv.x+face.u*uv.y);
 
     let theta = atan2(sphere.z, sphere.x);
-    let src_dims = vec2<f32>(textureDimensions(src));
-    let aspect = src_dims.x / src_dims.y;
     let phi = acos(sphere.y);
-    let eq_uv = vec2<f32>(
-        (theta + PI) / (2.0 * PI * aspect / 2.0),
-        phi / PI
+    let src_dims_u = textureDimensions(src);
+    let src_dims = vec2<f32>(src_dims_u);
+    var eq_uv = vec2<f32>(
+        (theta + PI) / (2.0 * PI),
+        phi / PI,
     );
-    let eq_pixel = vec2<i32>(eq_uv * vec2<f32>(textureDimensions(src)));
+    eq_uv.x = fract(eq_uv.x);
+    eq_uv.y = clamp(eq_uv.y, 0.0, 1.0);
+
+    var eq_pixel = vec2<i32>(eq_uv * src_dims);
+    eq_pixel.x = eq_pixel.x % i32(src_dims_u.x);
+    eq_pixel.y = clamp(eq_pixel.y, 0, i32(src_dims_u.y) - 1);
     var sample = textureLoad(src, eq_pixel, 0);
 
     textureStore(dst, vec2<i32>(gid.xy), i32(gid.z), sample); //vec4(face.f,1.0)

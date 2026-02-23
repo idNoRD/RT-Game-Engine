@@ -20,21 +20,15 @@ impl Upscaler {
                     wgpu::BindGroupLayoutEntry {
                         binding: 0,
                         visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::StorageTexture {
-                            access: wgpu::StorageTextureAccess::ReadOnly,
-                            format: wgpu::TextureFormat::Rgba16Float,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
                             view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
                         },
                         count: None,
                     },
                     wgpu::BindGroupLayoutEntry {
                         binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -56,12 +50,6 @@ impl Upscaler {
                             view_dimension: wgpu::TextureViewDimension::D2,
                             multisampled: false,
                         },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
                 ],
@@ -128,7 +116,7 @@ impl Upscaler {
             1 => fact = 4,
             2 => fact = 2,
             3 => fact = 1,
-            _ => fact = 8
+            _ => fact = 8,
         }
 
         return Self {
@@ -171,9 +159,7 @@ impl Upscaler {
         &mut self,
         device: &wgpu::Device,
         low_res: &wgpu::TextureView,
-        low_res_sampler: &wgpu::Sampler,
         depth: &wgpu::TextureView,
-        depth_sampler: &wgpu::Sampler,
         meta: &wgpu::Buffer,
     ) {
         let bindings = [
@@ -187,10 +173,6 @@ impl Upscaler {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::Sampler(low_res_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
                         resource: meta.as_entire_binding(),
                     },
                 ],
@@ -202,10 +184,6 @@ impl Upscaler {
                     wgpu::BindGroupEntry {
                         binding: 0,
                         resource: wgpu::BindingResource::TextureView(depth),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(depth_sampler),
                     },
                 ],
             }),

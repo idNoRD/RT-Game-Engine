@@ -208,8 +208,9 @@ impl<'a> State<'a> {
             present_mode: surface_compatibilities.present_modes[0],
             alpha_mode: surface_compatibilities.alpha_modes[0],
             view_formats: vec![],
-            desired_maximum_frame_latency: 3,
+            desired_maximum_frame_latency: 2,
         };
+        println!("{:#?}", surface_compatibilities.present_modes[0]);
         surface.configure(&device, &config);
         println!("Creating Sky");
 
@@ -618,10 +619,10 @@ impl<'a> State<'a> {
                     &self.ray_tracing.shadow_map_binding.as_ref().unwrap(),
                     &self.global_texture_pool,
                 );
-            }/*
-            render_pass.set_pipeline(self.debug_pipeline.as_ref().unwrap());
-            render_pass.set_bind_group(0, self.debug_bindings.as_ref().unwrap(), &[]);
-            render_pass.draw(0..6, 0..1);*/
+            } /*
+              render_pass.set_pipeline(self.debug_pipeline.as_ref().unwrap());
+              render_pass.set_bind_group(0, self.debug_bindings.as_ref().unwrap(), &[]);
+              render_pass.draw(0..6, 0..1);*/
         }
         let mut gui_out: Vec<TextureId> = Vec::new();
         let mut gui_refl: Option<u32> = None;
@@ -664,6 +665,12 @@ impl<'a> State<'a> {
         if let Some(shadows) = gui_shadows {
             self.graphics.shadows = shadows;
             self.ray_tracing.meta.quality.shadows = shadows;
+            self.ray_tracing.upscaler.factor = match shadows {
+                1 => 4,
+                2 => 2,
+                3 => 1,
+                _ => 1,
+            };
             self.ray_tracing.meta_buffer =
                 self.device
                     .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -681,16 +688,70 @@ impl<'a> State<'a> {
                 .write_buffer(&self.reflections.render_graphics, 0, gfx);
 
             self.ray_tracing.upscaler = Upscaler::new(&self.device, self.ray_tracing.meta);
-            self.resize(self.window.get_size());
+            self.rebuild_rt(self.window.get_framebuffer_size());
         }
         Ok(())
+    }
+    fn rebuild_rt(&mut self, new_size: (i32, i32)) {
+        let fact = self.ray_tracing.upscaler.factor as i32;
+        self.ray_tracing.meta.half_res = [(new_size.0 / fact) as u32, (new_size.1 / fact) as u32];
+        self.ray_tracing.meta.full_res = [(new_size.0) as u32, (new_size.1) as u32];
+        let shadow = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Shadow Map"),
+            size: wgpu::Extent3d {
+                width: self.ray_tracing.meta.half_res[0],
+                height: self.ray_tracing.meta.half_res[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let shadow_view = shadow.create_view(&wgpu::TextureViewDescriptor {
+            ..Default::default()
+        });
+        let meta_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Metadata buffer"),
+                contents: bytemuck::cast_slice(&[self.ray_tracing.meta]),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            });
+
+        self.ray_tracing
+            .upscaler
+            .create_upscaled_texture(&self.device, self.ray_tracing.meta);
+
+        self.ray_tracing.shadow = shadow;
+        self.ray_tracing.shadow_view = shadow_view;
+        self.ray_tracing.meta_buffer = meta_buffer;
+
+        self.ray_tracing.shadow_map_binding = Some(ray_trace::create_shadow_map_binding(
+            &self.device,
+            &self.ray_tracing.shadow_map_binding_layout,
+            &self.ray_tracing.upscaler.out_texture,
+            &self.ray_tracing.upscaler.sampler,
+        ));
+
+        let mut conf = self.config.clone();
+        conf.width = self.ray_tracing.meta.half_res[0];
+        conf.height = self.ray_tracing.meta.half_res[1];
+        self.ray_tracing.depth = Depth::make_depth_texture(&self.device, &conf, "Depth testing");
+        self.ray_tracing.depth_test =
+            DepthScene::new(&self.device, &conf, &self.reflections.binding_layout);
     }
     fn resize(&mut self, new_size: (i32, i32)) {
         if new_size.0 > 0 && new_size.1 > 0 {
             self.size = new_size;
             self.config.width = new_size.0 as u32;
             self.config.height = new_size.1 as u32;
-            self.surface.configure(&self.device, &self.config);
+            self.update_surface();
+
             self.depth_texture =
                 Depth::make_depth_texture(&self.device, &self.config, "depth_texture");
             self.world
@@ -699,65 +760,14 @@ impl<'a> State<'a> {
             self.hdr
                 .resize_hdr(&self.device, new_size.0 as u32, new_size.1 as u32);
 
-            let fact = self.ray_tracing.upscaler.factor as i32;
-            self.ray_tracing.meta.half_res =
-                [(new_size.0 / fact) as u32, (new_size.1 / fact) as u32];
-            self.ray_tracing.meta.full_res = [(new_size.0) as u32, (new_size.1) as u32];
-            let shadow = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("Shadow Map"),
-                size: wgpu::Extent3d {
-                    width: self.ray_tracing.meta.half_res[0],
-                    height: self.ray_tracing.meta.half_res[1],
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            let shadow_view = shadow.create_view(&wgpu::TextureViewDescriptor {
-                ..Default::default()
-            });
-            let meta_buffer = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("Metadata buffer"),
-                    contents: bytemuck::cast_slice(&[self.ray_tracing.meta]),
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                });
-
-            self.ray_tracing
-                .upscaler
-                .create_upscaled_texture(&self.device, self.ray_tracing.meta);
-
-            self.ray_tracing.shadow = shadow;
-            self.ray_tracing.shadow_view = shadow_view;
-            self.ray_tracing.meta_buffer = meta_buffer;
-
-            self.ray_tracing.shadow_map_binding = Some(ray_trace::create_shadow_map_binding(
-                &self.device,
-                &self.ray_tracing.shadow_map_binding_layout,
-                &self.ray_tracing.upscaler.out_texture,
-                &self.ray_tracing.upscaler.sampler,
-            ));
-
-            let mut conf = self.config.clone();
-            conf.width = self.ray_tracing.meta.half_res[0];
-            conf.height = self.ray_tracing.meta.half_res[1];
-            self.ray_tracing.depth =
-                Depth::make_depth_texture(&self.device, &conf, "Depth testing");
-            self.ray_tracing.depth_test =
-                DepthScene::new(&self.device, &conf, &self.reflections.binding_layout);
+            self.rebuild_rt(new_size);
         }
     }
 
     fn update_surface(&mut self) {
         let target = unsafe { wgpu::SurfaceTargetUnsafe::from_window(&self.window) }.unwrap();
         self.surface = unsafe { self.instance.create_surface_unsafe(target) }.unwrap();
+        self.surface.configure(&self.device, &self.config);
     }
     fn update(&mut self, counter: &mut FPS) {
         self.world
@@ -1346,7 +1356,7 @@ impl<'a> State<'a> {
                 mass: 0.0,
             },
         );
-        
+
         self.add_obj(
             "rust.glb",
             "models",
@@ -1362,23 +1372,23 @@ impl<'a> State<'a> {
                 friction: 0.2,
                 mass: 0.0,
             },
-        );/*
-        self.add_obj(
-            "shiny_metal.glb",
-            "models",
-            ObjMeta {
-                name: "shiny metal cube".to_string(),
-                instances_per_row: 1,
-                spacing: 0.0,
-                auto_rotate: false,
-                position: vec![Vector3::new(5.0, 0.0, 5.0)],
-                rotation: Quaternion::new(1.0, 0.0, 0.0, 0.0),
-                collider_type: ColliderType::Cuboid,
-                dynamic: false,
-                friction: 0.2,
-                mass: 0.0,
-            },
-        );*/
+        ); /*
+           self.add_obj(
+               "shiny_metal.glb",
+               "models",
+               ObjMeta {
+                   name: "shiny metal cube".to_string(),
+                   instances_per_row: 1,
+                   spacing: 0.0,
+                   auto_rotate: false,
+                   position: vec![Vector3::new(5.0, 0.0, 5.0)],
+                   rotation: Quaternion::new(1.0, 0.0, 0.0, 0.0),
+                   collider_type: ColliderType::Cuboid,
+                   dynamic: false,
+                   friction: 0.2,
+                   mass: 0.0,
+               },
+           );*/
 
         if self.world.light_binding.is_none() {
             self.create_dummy_light("cube.glb", "cube");
@@ -1653,19 +1663,19 @@ async fn main() {
         reflection_pass: 0,
     };
 
-    const WORLD_SIZE: f32 = 200.0;
+    const WORLD_SIZE: f32 = 250.0;
 
     let mut glfw_handle = glfw::init(fail_on_errors!()).unwrap();
 
     let (mut window, events) = glfw_handle.with_primary_monitor(|glfw, monitor_opt| {
         let monitor = monitor_opt.expect("No primary monitor found");
-        //let video_mode = monitor.get_video_mode().expect("Failed to get video mode");
+        let video_mode = monitor.get_video_mode().expect("Failed to get video mode");
 
         glfw.create_window(
-            1920,
-            1080,
-            "Game",
-            glfw::WindowMode::FullScreen(monitor),
+            video_mode.width,
+            video_mode.height,
+            "RT Game Engine",
+            glfw::WindowMode::Windowed,
         )
         .expect("Failed to create GLFW window.")
     });
@@ -1705,9 +1715,8 @@ async fn main() {
     };
     let mut last_option_click = Instant::now();
 
-    state.resize(state.window.get_size());
-
     state.window.make_current();
+    state.resize(state.window.get_framebuffer_size());
 
     while !state.window.should_close() {
         let now = Instant::now();
@@ -1960,7 +1969,6 @@ async fn main() {
                     _ => {}
                 },
                 glfw::WindowEvent::FramebufferSize(width, height) => {
-                    state.update_surface();
                     state.resize((width, height));
                 }
 
@@ -1974,7 +1982,9 @@ async fn main() {
         }
         match state.render(&mut gui, render_ui) {
             Ok(_) => {}
-            Err(wgpu::SurfaceError::Lost) => state.update_surface(),
+            Err(wgpu::SurfaceError::Lost) => {
+                state.resize(state.window.get_framebuffer_size());
+            }
             Err(e) => eprintln!("{:?}", e),
         }
         state.window.swap_buffers();
