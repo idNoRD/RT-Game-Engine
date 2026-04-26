@@ -32,6 +32,64 @@ The first image shows an object casting a shadow, while the second is its respec
 ![Shadows](docs/media/shadows.png)
 ![Shadow Mask](docs/media/shadow_mask.png)
 
+---
+
+Here is another example showing the full shadow mask, which uses the RGB channels to store reflection data (for Ray Tracing) alongside the shadows:
+
+![Example scene](docs/media/example_scene.png)
+![Full Shadow mask](docs/media/reflections.png)
+
+---
+
+## Ray Tracing for Reflections
+Ray Tracing can be used for Reflections
+- **Texture references** are pooled and de-duplicated, then sent to the GPU.
+- Utilises the **pre-existing** Ray Tracing pass for shadows; is calculated per pixel.
+- A ray is reflected from the visible point, and hits another triangle.
+- The intersected geometry is sampled, then rendered using PBR.
+- **Reflected colors** are stored in the **RGB** channels of the Shadow Mask, while shadow visibility is packed into the Alpha channel.
+
+**Benefits**
+- **Accurate** reflections
+- **Dynamic** - updated per frame
+- **World Space**; reflections can show **occluded objects**
+- **No visual artifacts**
+
+**Limitations**
+- **High compute cost** (averages at ~30 fps in moderately simple scenes)
+
+![RT reflections](docs/media/wet_scene.png)
+![RT reflections](docs/media/wet_reflections.png)
+![RT reflections](docs/media/wet_cube.png)
+
+---
+
+## Reflection Probes
+Reflections for **Low** and **Medium** use a reflection probe.
+- A **reflection probe** centered on the camera.
+- Every frame, the scene is **rendered** from each of the cube's six faces.
+- The hidden render is then used for reflections in the shader.
+
+**Benefits**
+- **Low** compute cost
+- Can be easily filtered for PBR
+- Compute **doesn't scale** with scene complexity
+
+**Limitations**
+- **Approximated** reflections
+- Prone to parallax errors due to the **lack of depth**
+- **Not World Space**; can only reflect onto **objects visible from the camera's position**
+
+![Probe example 1](docs/media/probe0.PNG)
+
+---
+
+Sometimes the reflections from the probe can start to break, as seen here:
+
+![Parallax Error](docs/media/probe_glitch.png)
+
+---
+
 
 ## Render Pipeline (Overview) 
 1. **Scene updates:** Instance and collision updates
@@ -54,7 +112,7 @@ The renderer uses a standard metallic/roughness workflow:
 
 ## PBR Screenshots:  
 
-These are screenshots of the same model shown with different PBR values
+These are screenshots of the same model (and skybox) shown with different PBR values
 
 ---
 
@@ -79,53 +137,6 @@ These are screenshots of the same model shown with different PBR values
 ### Different normal map
 
 ![Normal Map](docs/media/bead_blasted_normalMap.png)
-
----
-## Reflection Probes
-Reflections for **Low** and **Medium** use a reflection probe.
-- A **reflection probe** centered on the camera.
-- Every frame, the scene is **rendered** from each of the cube's six faces.
-- The hidden render is then used for reflections in the shader.
-
-**Benefits**
-- **Low** compute cost
-- Can be easily filtered for PBR
-- Compute **doesn't scale** with scene complexity
-
-**Limitations**
-- **Approximated** reflections
-- Prone to parallax errors due to the **lack of depth**
-- **Not World Space**; can only reflect onto **objects visible from the camera's position**
-
-![Probe example 1](docs/media/probe0.PNG)
-
----
-
-Sometimes reflections from the probe can start to break, as seen here:
-
-![Parallax Error](docs/media/probe_glitch.png)
-
----
-## Ray Tracing for Reflections
-Ray Tracing can be used for Reflections
-- **Texture references** are pooled and de-duplicated, then sent to the GPU.
-- Utilises the **pre-existing** Ray Tracing pass for shadows; is calculated per pixel.
-- A ray is reflected from the visible point, and hits another triangle.
-- The intersected geometry is sampled, then rendered using PBR.
-- **Reflected colors** are stored in the **RGB** channels of the Shadow Mask, while shadow visibility is packed into the Alpha channel.
-
-**Benefits**
-- **Accurate** reflections
-- **Dynamic** - updated per frame
-- **World Space**; reflections can show **occluded objects**
-- **No visual artifacts**
-
-**Limitations**
-- **High compute cost** (averages at ~30 fps in moderately simple scenes)
-- **Cannot be upscaled** as the current upscale pass only processes the Alpha channel
-
-![Example image0](docs/media/rt_full.png)
-![Example image1](docs/media/rt.png)
 
 ---
 

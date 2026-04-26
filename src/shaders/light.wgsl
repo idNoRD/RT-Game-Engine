@@ -22,7 +22,7 @@ struct VertexOutput {
 };
 @vertex
 fn vs_main(model: VertexInput, light: Light) -> VertexOutput {
-    let scale = 0.25;
+    let scale = 0.1;
     var out: VertexOutput;
     out.clip_position = camera.view_proj*vec4<f32>(model.position*scale+light.position,1.0);
     out.color = light.color;
@@ -31,5 +31,5 @@ fn vs_main(model: VertexInput, light: Light) -> VertexOutput {
 }
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    return vec4<f32>(in.color,in.transparency);
+    return vec4<f32>(in.color*5.0,in.transparency);
 }
