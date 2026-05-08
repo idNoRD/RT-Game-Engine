@@ -164,23 +164,31 @@ impl<'a> State<'a> {
     ) -> Self {
         let size = window.get_framebuffer_size();
         let instance_descriptor = wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            flags: wgpu::InstanceFlags::VALIDATION,
+            // backends: wgpu::Backends::all(),
+            // flags: wgpu::InstanceFlags::VALIDATION,
+            backends: wgpu::Backends::METAL,
+            flags: wgpu::InstanceFlags::empty(),
             ..Default::default()
         };
         let instance = wgpu::Instance::new(&instance_descriptor);
         let target = unsafe { wgpu::SurfaceTargetUnsafe::from_window(&window) }.unwrap();
         let surface = unsafe { instance.create_surface_unsafe(target) }.unwrap();
         let adapter_descripter = wgpu::RequestAdapterOptionsBase {
-            power_preference: wgpu::PowerPreference::default(),
+            // power_preference: wgpu::PowerPreference::default(),
+            power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
         };
         let adapter = instance.request_adapter(&adapter_descripter).await.unwrap();
+        let info = adapter.get_info();
+        println!("GPU: {} ({:?})", info.name, info.backend);
         let mut adapter_limits = wgpu::Limits::default();
         adapter_limits.max_buffer_size = adapter.limits().max_buffer_size;
         adapter_limits.max_bind_groups = 5;
-        adapter_limits.max_binding_array_elements_per_shader_stage = 128;
+        // adapter_limits.max_binding_array_elements_per_shader_stage = 128;
+        let max_binding_array = adapter.limits().max_binding_array_elements_per_shader_stage;
+        println!("max_binding_array_elements_per_shader_stage: {}", max_binding_array);
+        adapter_limits.max_binding_array_elements_per_shader_stage = max_binding_array;
 
         let device_desciptor = wgpu::DeviceDescriptor {
             required_features: wgpu::Features::TEXTURE_BINDING_ARRAY
@@ -232,7 +240,7 @@ impl<'a> State<'a> {
             let device = device.clone();
             let queue = queue.clone();
             move || {
-                loader.from_equirectangular_img(&device, &queue, sky_file, "sky", 4096, Some("Sky"))
+                loader.from_equirectangular_img(&device, &queue, sky_file, "sky", 512, Some("Sky")) // changed from 4096 to 512
             }
         });
         let material_binding_layout: wgpu::BindGroupLayout;
@@ -1657,9 +1665,12 @@ async fn main() {
     let mut render_ui = true;
 
     let gs = GraphicsSettings {
-        shadows: 3,
-        reflections: 3,
-        upscale: 3,
+        // shadows: 3,
+        // reflections: 3,
+        // upscale: 3,
+        shadows: 0,
+        reflections: 0,
+        upscale: 0,
         reflection_pass: 0,
     };
 
