@@ -64,6 +64,14 @@ struct Light {
     colour: vec3<f32>,
     transparency: f32,
 }
+struct SdfPrimitive {
+    center:   vec3<f32>,
+    kind:     u32,
+    half_ext: vec3<f32>,
+    roughness: f32,
+    color:    vec3<f32>,
+    metallic: f32,
+}
 struct Graphics {
     shadows: u32,
     reflections: u32,
@@ -92,6 +100,7 @@ const SHADOW_RAY_MIN_T: f32 = 1e-3;
 
 @group(3) @binding(0) var<storage, read> bvh_nodes: array<BvhNode>;
 @group(3) @binding(1) var<storage, read> lights: array<Light>;
+@group(3) @binding(2) var<storage, read> sdf_primitives: array<SdfPrimitive>;
 
 @group(4) @binding(0) var sky: texture_cube<f32>;
 @group(4) @binding(1) var sky_sampler: sampler;
@@ -263,6 +272,24 @@ fn traverse_bvh(ray: Ray, inst: Inst, h_min: f32, h_max: f32, _id: vec3<u32>) ->
     return hit_info;
 }
 
+fn ray_sdf_sphere(ray: Ray, prim: SdfPrimitive, max_t: f32) -> f32 {
+    let oc = ray.origin - prim.center;
+    let r = prim.half_ext.x;
+    let b = dot(oc, ray.direction);
+    let c = dot(oc, oc) - r * r;
+    let h = b * b - c;
+    if h < 0.0 { return -1.0; }
+    let t = -b - sqrt(h);
+    if t > SHADOW_RAY_MIN_T && t < max_t { return t; }
+    return -1.0;
+}
+
+fn ray_sdf_box(ray: Ray, prim: SdfPrimitive, max_t: f32) -> f32 {
+    let t = aabb_intersect(ray, prim.center - prim.half_ext, prim.center + prim.half_ext);
+    if t > SHADOW_RAY_MIN_T && t < max_t { return t; }
+    return -1.0;
+}
+
 fn is_light_blocked(ray: Ray, light_pos: vec3<f32>, max: f32) -> vec2<f32> {
 
     for (var i = 0u; i < arrayLength(&global_inst); i++) {
@@ -271,6 +298,20 @@ fn is_light_blocked(ray: Ray, light_pos: vec3<f32>, max: f32) -> vec2<f32> {
             return vec2<f32>(0.2, 0.0);
         }
     }
+
+    for (var i = 0u; i < arrayLength(&sdf_primitives); i++) {
+        let prim = sdf_primitives[i];
+        var t = -1.0;
+        if prim.kind == 0u {
+            t = ray_sdf_sphere(ray, prim, max);
+        } else {
+            t = ray_sdf_box(ray, prim, max);
+        }
+        if t >= 0.0 {
+            return vec2<f32>(0.2, 0.0);
+        }
+    }
+
     return vec2<f32>(1.0, 0.0);
 }
 

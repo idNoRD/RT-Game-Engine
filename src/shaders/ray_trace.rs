@@ -35,6 +35,8 @@ pub struct RayTracing {
     pub meta: GpuMeta,
     pub meta_buffer: wgpu::Buffer,
 
+    pub sdf_buffer: wgpu::Buffer,
+
     pub upscaler: Upscaler,
     pub depth_test: DepthScene,
     pub depth: Depth,
@@ -168,6 +170,16 @@ impl RayTracing {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             }),
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -255,6 +267,22 @@ impl RayTracing {
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
+        });
+
+        // Dummy far-away primitive so the buffer is never zero-length.
+        // Shadow rays will never intersect it (center is 1e9 units away).
+        let dummy_sdf = GpuSdfPrimitive {
+            center:   [1e9, 1e9, 1e9],
+            kind:     0,
+            half_ext: [0.001, 0.001, 0.001],
+            roughness: 0.5,
+            color:    [0.0, 0.0, 0.0],
+            metallic: 0.0,
+        };
+        let sdf_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("SDF primitives"),
+            contents: bytemuck::cast_slice(&[dummy_sdf]),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
         let upscaler = Upscaler::new(&device, meta);
@@ -347,6 +375,7 @@ impl RayTracing {
             layouts,
             meta,
             meta_buffer,
+            sdf_buffer,
             upscaler,
             texture_view_manager,
             depth_test,
@@ -469,6 +498,7 @@ impl RayTracing {
         gloabl_instances: &wgpu::Buffer,
         lights: &wgpu::Buffer,
         bvh_nodes: &wgpu::Buffer,
+        sdf: &wgpu::Buffer,
     ) -> [wgpu::BindGroup; 4] {
         let shadow_bindings = [
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -532,6 +562,10 @@ impl RayTracing {
                     wgpu::BindGroupEntry {
                         binding: 1,
                         resource: lights.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: sdf.as_entire_binding(),
                     },
                 ],
             }),
@@ -773,6 +807,17 @@ pub struct GpuTri {
 
     pub uvc1: [f32; 2],
     pub uvc2: [f32; 2],
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Debug, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuSdfPrimitive {
+    pub center:   [f32; 3],
+    pub kind:     u32,       // 0 = sphere, 1 = box
+    pub half_ext: [f32; 3], // sphere: radius (xyz equal); box: half-extents
+    pub roughness: f32,
+    pub color:    [f32; 3],
+    pub metallic: f32,
 }
 
 pub fn create_display_binding(
@@ -1101,5 +1146,233 @@ impl TextureViewManager {
                 },
             ],
         }))
+    }
+}
+
+pub struct SdfCompositor {
+    pub pipeline: wgpu::ComputePipeline,
+    pub pipeline_layout: wgpu::PipelineLayout,
+    pub layouts: [wgpu::BindGroupLayout; 4],
+    pub bind_group: Option<[wgpu::BindGroup; 4]>,
+}
+
+impl SdfCompositor {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let layouts = [
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("SDF Group 0: Camera+Primitives+Lights"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            }),
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("SDF Group 1: Depth"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                }],
+            }),
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("SDF Group 2: HDR Output"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                }],
+            }),
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("SDF Group 3: Sky"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::Cube,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            }),
+        ];
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("SDF Composite Pipeline Layout"),
+            bind_group_layouts: &[&layouts[0], &layouts[1], &layouts[2], &layouts[3]],
+            push_constant_ranges: &[],
+        });
+        let shader =
+            device.create_shader_module(wgpu::include_wgsl!("../shaders/sdf_composite.wgsl"));
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("SDF Composite Pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("sdf_composite"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Self {
+            pipeline,
+            pipeline_layout,
+            layouts,
+            bind_group: None,
+        }
+    }
+
+    /// Compile the pipeline from an in-memory WGSL source string.
+    pub fn compile_from_source(&mut self, device: &wgpu::Device, source: &str) {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sdf_composite (live)"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        self.pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("SDF Composite Pipeline (live)"),
+            layout: Some(&self.pipeline_layout),
+            module: &shader,
+            entry_point: Some("sdf_composite"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+    }
+
+    /// Reload from `src/shaders/sdf_composite.wgsl` on disk.
+    /// Returns the loaded source on success so the caller can sync its copy.
+    pub fn reload_pipeline(&mut self, device: &wgpu::Device) -> Option<String> {
+        let source = match std::fs::read_to_string("src/shaders/sdf_composite.wgsl") {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[SDF] reload failed — can't read file: {}", e);
+                return None;
+            }
+        };
+        self.compile_from_source(device, &source);
+        eprintln!("[SDF] shader reloaded ok");
+        Some(source)
+    }
+
+    pub fn create_bindings(
+        &mut self,
+        device: &wgpu::Device,
+        camera_buf: &wgpu::Buffer,
+        sdf_buf: &wgpu::Buffer,
+        lights_buf: &wgpu::Buffer,
+        depth_view: &wgpu::TextureView,
+        hdr_view: &wgpu::TextureView,
+        sky_view: &wgpu::TextureView,
+        sky_sampler: &wgpu::Sampler,
+    ) {
+        self.bind_group = Some([
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("SDF Group 0"),
+                layout: &self.layouts[0],
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: camera_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: sdf_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: lights_buf.as_entire_binding(),
+                    },
+                ],
+            }),
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("SDF Group 1"),
+                layout: &self.layouts[1],
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(depth_view),
+                }],
+            }),
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("SDF Group 2"),
+                layout: &self.layouts[2],
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(hdr_view),
+                }],
+            }),
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("SDF Group 3"),
+                layout: &self.layouts[3],
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(sky_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(sky_sampler),
+                    },
+                ],
+            }),
+        ]);
+    }
+
+    pub fn dispatch(&self, encoder: &mut wgpu::CommandEncoder, width: u32, height: u32) {
+        let bindings = match &self.bind_group {
+            Some(b) => b,
+            None => return,
+        };
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("SDF Composite Pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &bindings[0], &[]);
+        pass.set_bind_group(1, &bindings[1], &[]);
+        pass.set_bind_group(2, &bindings[2], &[]);
+        pass.set_bind_group(3, &bindings[3], &[]);
+        pass.dispatch_workgroups((width + 7) / 8, (height + 7) / 8, 1);
     }
 }

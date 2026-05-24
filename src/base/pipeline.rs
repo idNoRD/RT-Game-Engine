@@ -198,7 +198,9 @@ impl HdrPipeline {
             width,
             height,
             format,
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::STORAGE_BINDING,
             wgpu::FilterMode::Nearest,
             Some("Hdr::texture"),
         );
@@ -308,7 +310,9 @@ impl HdrPipeline {
             width,
             height,
             wgpu::TextureFormat::Rgba16Float,
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::STORAGE_BINDING,
             wgpu::FilterMode::Nearest,
             Some("Hdr::texture"),
         );

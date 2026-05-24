@@ -12,7 +12,7 @@ use rapier3d::{na::Vector3 as RapVec3, prelude::RigidBodyHandle};
 use rayon::prelude::*;
 use shaders::{
     light::{Light, LightInstance},
-    ray_trace::{self, BvhNode, GpuInstance},
+    ray_trace::{self, BvhNode, GpuInstance, GpuSdfPrimitive, SdfCompositor},
     sky,
 };
 use std::{
@@ -20,6 +20,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use arboard::Clipboard;
 use tokio::{self};
 use wgpu::{self, util::DeviceExt};
 mod base;
@@ -147,6 +148,10 @@ struct State<'a> {
     debug_bindings: Option<wgpu::BindGroup>,
     debug_pipeline: Option<wgpu::RenderPipeline>,
     ray_tracing: RayTracing,
+    sdf_compositor: SdfCompositor,
+    sdf_primitives: Vec<GpuSdfPrimitive>,
+    sdf_shader_source: String,
+    sdf_sel: (usize, usize),
     graphics: GraphicsSettings,
     reflections: Probe,
     sky: CubeTexture,
@@ -424,6 +429,10 @@ impl<'a> State<'a> {
             sun,
             spin_speed: 0.0,
         };
+        let sdf_compositor = SdfCompositor::new(&device);
+        let sdf_shader_source = std::fs::read_to_string("src/shaders/sdf_composite.wgsl")
+            .unwrap_or_else(|_| include_str!("shaders/sdf_composite.wgsl").to_string());
+
         Self {
             instance,
             surface,
@@ -443,6 +452,10 @@ impl<'a> State<'a> {
             debug_bindings: None,
             debug_pipeline: None,
             ray_tracing,
+            sdf_compositor,
+            sdf_primitives: vec![],
+            sdf_shader_source,
+            sdf_sel: (0, 0),
             graphics: settings,
             reflections,
             sky,
@@ -632,6 +645,13 @@ impl<'a> State<'a> {
               render_pass.set_bind_group(0, self.debug_bindings.as_ref().unwrap(), &[]);
               render_pass.draw(0..6, 0..1);*/
         }
+        // SDF composite: ray march SDF primitives into the HDR texture
+        self.sdf_compositor.dispatch(
+            &mut command_encoder,
+            self.size.0 as u32,
+            self.size.1 as u32,
+        );
+
         let mut gui_out: Vec<TextureId> = Vec::new();
         let mut gui_refl: Option<u32> = None;
         let mut gui_shadows: Option<u32> = None;
@@ -769,6 +789,17 @@ impl<'a> State<'a> {
                 .resize_hdr(&self.device, new_size.0 as u32, new_size.1 as u32);
 
             self.rebuild_rt(new_size);
+
+            self.sdf_compositor.create_bindings(
+                &self.device,
+                &self.world.camera_buffer,
+                &self.ray_tracing.sdf_buffer,
+                &self.world.light_buf,
+                &self.depth_texture.view,
+                self.hdr.view_hdr(),
+                &self.sky.view,
+                &self.sky.sampler,
+            );
         }
     }
 
@@ -1033,6 +1064,7 @@ impl<'a> State<'a> {
             &buffers[3],
             &self.world.light_buf,
             &buffers[4],
+            &self.ray_tracing.sdf_buffer,
         );
 
         self.ray_tracing.binding0 = Some(shadow_bindings[0].to_owned());
@@ -1437,6 +1469,34 @@ impl<'a> State<'a> {
             &bvh_nodes,
         );
 
+        // Define SDF primitives for the experiment
+        let sdf_primitives = vec![
+            GpuSdfPrimitive {
+                center:   [5.0, 1.5, 5.0],
+                kind:     0,
+                half_ext: [1.5, 1.5, 1.5],
+                roughness: 0.05,
+                color:    [0.8, 0.3, 0.1],
+                metallic: 0.9,
+            },
+            GpuSdfPrimitive {
+                center:   [-4.0, 1.0, -4.0],
+                kind:     1,
+                half_ext: [1.0, 1.0, 1.0],
+                roughness: 0.7,
+                color:    [0.2, 0.5, 0.9],
+                metallic: 0.0,
+            },
+        ];
+        self.ray_tracing.sdf_buffer = self.device.create_buffer_init(
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("SDF primitives"),
+                contents: bytemuck::cast_slice(&sdf_primitives),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            },
+        );
+        self.sdf_primitives = sdf_primitives;
+
         self.ray_tracing.create_shadow_bindings(
             &self.device,
             &self.world.camera_buffer,
@@ -1446,6 +1506,19 @@ impl<'a> State<'a> {
             &buffers[3],
             &self.world.light_buf,
             &buffers[4],
+            &self.ray_tracing.sdf_buffer,
+        );
+
+        // Build SDF compositor bind groups now that textures are ready
+        self.sdf_compositor.create_bindings(
+            &self.device,
+            &self.world.camera_buffer,
+            &self.ray_tracing.sdf_buffer,
+            &self.world.light_buf,
+            &self.depth_texture.view,
+            self.hdr.view_hdr(),
+            &self.sky.view,
+            &self.sky.sampler,
         );
 
         //Debug
@@ -1575,6 +1648,117 @@ impl<'a> State<'a> {
                 if response.changed() {
                     self.world.spin_speed = b;
                 }
+
+                ui.separator();
+                ui.label("SDF Primitives");
+                ui.horizontal(|ui| {
+                    if ui.button("Reload from disk [R]").clicked() {
+                        if let Some(src) = self.sdf_compositor.reload_pipeline(&self.device) {
+                            self.sdf_shader_source = src;
+                        }
+                    }
+                    if ui.button("Apply shader").clicked() {
+                        self.sdf_compositor.compile_from_source(&self.device, &self.sdf_shader_source.clone());
+                    }
+                });
+                egui::CollapsingHeader::new("SDF Shader Editor")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("sdf_shader_scroll")
+                            .max_height(300.0)
+                            .show(ui, |ui| {
+                                let te = egui::TextEdit::multiline(&mut self.sdf_shader_source)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(f32::INFINITY)
+                                    .show(ui);
+                                // Only update stored selection when there is an actual range.
+                                // This way clicking a button (which briefly steals focus and
+                                // collapses the selection to a cursor) doesn't erase it.
+                                if let Some(cr) = te.cursor_range {
+                                    let a = cr.primary.index;
+                                    let b = cr.secondary.index;
+                                    if a != b {
+                                        self.sdf_sel = (a.min(b), a.max(b));
+                                    }
+                                }
+                            });
+                        ui.horizontal(|ui| {
+                            if ui.button("Copy selected").clicked() {
+                                let (s, e) = self.sdf_sel;
+                                let e = e.min(self.sdf_shader_source.len());
+                                let s = s.min(e);
+                                if s < e {
+                                    let text = self.sdf_shader_source[s..e].to_string();
+                                    if let Ok(mut cb) = Clipboard::new() {
+                                        let _ = cb.set_text(text);
+                                    }
+                                }
+                            }
+                            if ui.button("Paste").clicked() {
+                                if let Ok(mut cb) = Clipboard::new() {
+                                    if let Ok(text) = cb.get_text() {
+                                        let (s, e) = self.sdf_sel;
+                                        let e = e.min(self.sdf_shader_source.len());
+                                        let s = s.min(e);
+                                        self.sdf_shader_source.replace_range(s..e, &text);
+                                        self.sdf_sel = (s, s);
+                                    }
+                                }
+                            }
+                        });
+                    });
+                let mut sdf_changed = false;
+                for (idx, prim) in self.sdf_primitives.iter_mut().enumerate() {
+                    let header = if prim.kind == 0 {
+                        format!("Sphere {}", idx)
+                    } else {
+                        format!("Box {}", idx)
+                    };
+                    ui.collapsing(header, |ui| {
+                        egui::ComboBox::from_label(format!("Type##{}", idx))
+                            .selected_text(if prim.kind == 0 { "Sphere" } else { "Box" })
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(prim.kind == 0, "Sphere").clicked() {
+                                    prim.kind = 0;
+                                    sdf_changed = true;
+                                }
+                                if ui.selectable_label(prim.kind == 1, "Box").clicked() {
+                                    prim.kind = 1;
+                                    sdf_changed = true;
+                                }
+                            });
+
+                        ui.label("Position");
+                        if ui.add(egui::Slider::new(&mut prim.center[0], -50.0..=50.0).text("X")).changed() { sdf_changed = true; }
+                        if ui.add(egui::Slider::new(&mut prim.center[1], -50.0..=50.0).text("Y")).changed() { sdf_changed = true; }
+                        if ui.add(egui::Slider::new(&mut prim.center[2], -50.0..=50.0).text("Z")).changed() { sdf_changed = true; }
+
+                        ui.label("Size");
+                        let size_x_label = if prim.kind == 0 { "Radius" } else { "X" };
+                        if ui.add(egui::Slider::new(&mut prim.half_ext[0], 0.05..=10.0).text(size_x_label)).changed() { sdf_changed = true; }
+                        if prim.kind == 1 {
+                            if ui.add(egui::Slider::new(&mut prim.half_ext[1], 0.05..=10.0).text("Y")).changed() { sdf_changed = true; }
+                            if ui.add(egui::Slider::new(&mut prim.half_ext[2], 0.05..=10.0).text("Z")).changed() { sdf_changed = true; }
+                        }
+
+                        ui.label("Material");
+                        if ui.add(egui::Slider::new(&mut prim.roughness, 0.0..=1.0).text("Roughness")).changed() { sdf_changed = true; }
+                        if ui.add(egui::Slider::new(&mut prim.metallic, 0.0..=1.0).text("Metallic")).changed() { sdf_changed = true; }
+
+                        ui.label("Color");
+                        if ui.add(egui::Slider::new(&mut prim.color[0], 0.0..=1.0).text("R")).changed() { sdf_changed = true; }
+                        if ui.add(egui::Slider::new(&mut prim.color[1], 0.0..=1.0).text("G")).changed() { sdf_changed = true; }
+                        if ui.add(egui::Slider::new(&mut prim.color[2], 0.0..=1.0).text("B")).changed() { sdf_changed = true; }
+                    });
+                }
+                if sdf_changed {
+                    self.queue.write_buffer(
+                        &self.ray_tracing.sdf_buffer,
+                        0,
+                        bytemuck::cast_slice(&self.sdf_primitives),
+                    );
+                }
             });
         });
         let paint_jobs = gui.context.tessellate(full_output.shapes, pixels_per_point);
@@ -1692,6 +1876,7 @@ async fn main() {
     });
 
     window.set_key_polling(true);
+    window.set_char_polling(true);
     window.set_mouse_button_polling(true);
     window.set_cursor_pos_polling(true);
     window.set_framebuffer_size_polling(true);
@@ -1755,6 +1940,11 @@ async fn main() {
                             .push(egui::Event::PointerMoved(egui::pos2(x as f32, y as f32)));
                     }
                 }
+                WindowEvent::Char(c) => {
+                    if render_ui {
+                        gui.state.events.push(egui::Event::Text(c.to_string()));
+                    }
+                }
                 WindowEvent::Key(Key::Tab, _, Action::Press, _) => {
                     match state.window.get_cursor_mode() {
                         glfw::CursorMode::Normal => {
@@ -1763,7 +1953,48 @@ async fn main() {
                         _ => state.window.set_cursor_mode(glfw::CursorMode::Normal),
                     }
                 }
-                WindowEvent::Key(key, _, action, _) => match key {
+                WindowEvent::Key(key, _, action, mods) => {
+                    if render_ui {
+                        let pressed = action != Action::Release;
+                        let modifiers = egui::Modifiers {
+                            alt: mods.contains(glfw::Modifiers::Alt),
+                            ctrl: mods.contains(glfw::Modifiers::Control),
+                            shift: mods.contains(glfw::Modifiers::Shift),
+                            mac_cmd: mods.contains(glfw::Modifiers::Super),
+                            command: mods.contains(glfw::Modifiers::Control)
+                                || mods.contains(glfw::Modifiers::Super),
+                        };
+                        let egui_key = match key {
+                            Key::Backspace => Some(egui::Key::Backspace),
+                            Key::Delete => Some(egui::Key::Delete),
+                            Key::Enter | Key::KpEnter => Some(egui::Key::Enter),
+                            Key::Left => Some(egui::Key::ArrowLeft),
+                            Key::Right => Some(egui::Key::ArrowRight),
+                            Key::Up => Some(egui::Key::ArrowUp),
+                            Key::Down => Some(egui::Key::ArrowDown),
+                            Key::Home => Some(egui::Key::Home),
+                            Key::End => Some(egui::Key::End),
+                            Key::PageUp => Some(egui::Key::PageUp),
+                            Key::PageDown => Some(egui::Key::PageDown),
+                            Key::Escape => None, // handled unconditionally below
+                            Key::A => Some(egui::Key::A),
+                            Key::C => Some(egui::Key::C),
+                            Key::V => Some(egui::Key::V),
+                            Key::X => Some(egui::Key::X),
+                            Key::Z => Some(egui::Key::Z),
+                            _ => None,
+                        };
+                        if let Some(k) = egui_key {
+                            gui.state.events.push(egui::Event::Key {
+                                key: k,
+                                physical_key: None,
+                                pressed,
+                                repeat: action == Action::Repeat,
+                                modifiers,
+                            });
+                        }
+                    }
+                    if !render_ui { match key {
                     Key::Num8 => {
                         if Instant::now().duration_since(last_option_click)
                             >= Duration::from_millis(400)
@@ -1965,20 +2196,27 @@ async fn main() {
                             last_option_click = Instant::now();
                         }
                     }
-                    Key::U => {
-                        if Instant::now().duration_since(last_option_click)
-                            >= Duration::from_millis(1000)
-                            && (action == Action::Press)
-                        {
-                            if render_ui {
-                                render_ui = false;
-                            } else {
-                                render_ui = true;
-                            }
-                        }
-                    }
                     _ => {}
-                },
+                }}
+                if key == Key::U
+                    && action == Action::Press
+                    && Instant::now().duration_since(last_option_click)
+                        >= Duration::from_millis(1000)
+                {
+                    render_ui = !render_ui;
+                    last_option_click = Instant::now();
+                }
+                if key == Key::Escape
+                    && action == Action::Press
+                    && Instant::now().duration_since(last_option_click)
+                        >= Duration::from_millis(300)
+                {
+                    println!("Cube positions: {}", final_pos);
+                    println!("Light positions: {}", final_lights);
+                    state.window.set_should_close(true);
+                    last_option_click = Instant::now();
+                }
+                }
                 glfw::WindowEvent::FramebufferSize(width, height) => {
                     state.resize((width, height));
                 }

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+arboard = "3"
 anyhow = "1.0.96"
 bimap = "0.6.3"
 bytemuck = { version = "1.20.0", features = ["derive"] }

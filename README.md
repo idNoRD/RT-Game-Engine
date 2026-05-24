@@ -2,6 +2,14 @@
 
 A from-scratch game engine written in **Rust** using **WGPU**, featuring real-time **Ray Tracing** and Physically Based Rendering (PBR)
 
+## Running
+
+```bash
+cargo run --release
+```
+
+> **Note:** Requires [Rust](https://rustup.rs/) to be installed.
+
 ![Rust Logo](docs/media/spinning_rust.gif)
 
 ## Tech
