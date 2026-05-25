@@ -218,6 +218,150 @@ fn sdf_snake_s5(p: vec3<f32>, prim: SdfPrimitive) -> f32 {
     return d;
 }
 
+// --- Spherical Harmonics (real, cartesian, L2-normalized over S²) ---
+fn Y11 (d: vec3<f32>) -> f32 { return 0.48860 * d.x; }
+fn Y1n1(d: vec3<f32>) -> f32 { return 0.48860 * d.y; }
+fn Y10 (d: vec3<f32>) -> f32 { return 0.48860 * d.z; }
+fn Y22 (d: vec3<f32>) -> f32 { return 0.54627 * (d.x*d.x - d.y*d.y); }
+fn Y2n2(d: vec3<f32>) -> f32 { return 1.09255 * d.x * d.y; }
+fn Y20 (d: vec3<f32>) -> f32 { return 0.31539 * (2.0*d.z*d.z - d.x*d.x - d.y*d.y); }
+fn Y21 (d: vec3<f32>) -> f32 { return 1.09255 * d.x * d.z; }
+fn Y2n1(d: vec3<f32>) -> f32 { return 1.09255 * d.y * d.z; }
+fn Y33 (d: vec3<f32>) -> f32 { return 0.59004 * d.x * (d.x*d.x - 3.0*d.y*d.y); }
+fn Y3n3(d: vec3<f32>) -> f32 { return 0.59004 * d.y * (3.0*d.x*d.x - d.y*d.y); }
+fn Y31 (d: vec3<f32>) -> f32 { return 0.45740 * d.x * (4.0*d.z*d.z - d.x*d.x - d.y*d.y); }
+fn Y3n1(d: vec3<f32>) -> f32 { return 0.45740 * d.y * (4.0*d.z*d.z - d.x*d.x - d.y*d.y); }
+fn Y30 (d: vec3<f32>) -> f32 { return 0.37318 * d.z * (2.0*d.z*d.z - 3.0*(d.x*d.x + d.y*d.y)); }
+fn Y32 (d: vec3<f32>) -> f32 { return 1.44530 * d.z * (d.x*d.x - d.y*d.y); }
+fn Y3n2(d: vec3<f32>) -> f32 { return 2.89061 * d.x * d.y * d.z; }
+
+// LOD: how many SH orders to evaluate based on camera-to-segment distance in units of r
+fn sh_lod_order(cam_dist_over_r: f32) -> u32 {
+    if cam_dist_over_r > 40.0 { return 0u; }
+    if cam_dist_over_r > 20.0 { return 1u; }
+    if cam_dist_over_r > 10.0 { return 2u; }
+    return 3u;
+}
+
+// Animated SH radial displacement as a fraction of r (sums active orders)
+fn sh_deform_frac(dir: vec3<f32>, order: u32, t: f32, ph: f32) -> f32 {
+    var v = 0.0;
+    if order < 1u { return v; }
+    // l=1: dominant orientation + primary wiggle
+    v += sin(t * 0.80 + ph)        * Y10 (dir) * 0.50;
+    v += sin(t * 1.00 + ph + 1.1)  * Y1n1(dir) * 0.38;
+    v += sin(t * 0.70 + ph + 2.3)  * Y11 (dir) * 0.28;
+    if order < 2u { return v; }
+    // l=2: secondary shape bumps
+    v += sin(t * 1.50 + ph)        * Y20 (dir) * 0.24;
+    v += sin(t * 1.80 + ph + 0.7)  * Y22 (dir) * 0.20;
+    v += sin(t * 1.60 + ph + 1.5)  * Y2n2(dir) * 0.18;
+    v += sin(t * 2.00 + ph + 2.2)  * Y21 (dir) * 0.17;
+    v += sin(t * 1.70 + ph + 2.9)  * Y2n1(dir) * 0.15;
+    if order < 3u { return v; }
+    // l=3: fine surface detail
+    v += sin(t * 2.40 + ph)        * Y30 (dir) * 0.13;
+    v += sin(t * 2.70 + ph + 0.4)  * Y33 (dir) * 0.12;
+    v += sin(t * 2.50 + ph + 0.9)  * Y3n3(dir) * 0.12;
+    v += sin(t * 2.90 + ph + 1.4)  * Y31 (dir) * 0.11;
+    v += sin(t * 2.60 + ph + 1.9)  * Y3n1(dir) * 0.11;
+    v += sin(t * 2.80 + ph + 2.5)  * Y32 (dir) * 0.10;
+    v += sin(t * 3.00 + ph + 3.1)  * Y3n2(dir) * 0.09;
+    return v;
+}
+
+// Thin spike capsule rooted at the segment sphere surface, pointing outward
+fn sh_spike(lp: vec3<f32>, seg: vec3<f32>, r: f32, axis: vec3<f32>, spike_len: f32) -> f32 {
+    return sdf_capsule_pts(lp, seg + axis * r, seg + axis * (r + spike_len), r * 0.06);
+}
+
+// SH vector spikes: one per active basis direction, length ∝ |animated coefficient|
+// Orders unlock more spike directions as the camera closes in.
+fn sdf_sh_vectors(lp: vec3<f32>, seg: vec3<f32>, r: f32, order: u32, t: f32, ph: f32) -> f32 {
+    var d = 1e9;
+    if order < 1u { return d; }
+    let s = r * 0.60;  // max spike length
+
+    // l=1 — 3 cardinal spikes
+    d = min(d, sh_spike(lp, seg, r, vec3<f32>(0.0,  0.0,  1.0), abs(sin(t*0.80+ph))       * 0.50 * s));
+    d = min(d, sh_spike(lp, seg, r, vec3<f32>(0.0,  1.0,  0.0), abs(sin(t*1.00+ph+1.1))   * 0.38 * s));
+    d = min(d, sh_spike(lp, seg, r, vec3<f32>(1.0,  0.0,  0.0), abs(sin(t*0.70+ph+2.3))   * 0.28 * s));
+    if order < 2u { return d; }
+
+    // l=2 — 5 diagonal spikes (q = 1/√2)
+    let q = 0.70711;
+    d = min(d, sh_spike(lp, seg, r, vec3<f32>(0.0,  q,    q  ), abs(sin(t*1.50+ph))       * 0.24 * s));
+    d = min(d, sh_spike(lp, seg, r, vec3<f32>( q,   q,    0.0), abs(sin(t*1.80+ph+0.7))   * 0.20 * s));
+    d = min(d, sh_spike(lp, seg, r, vec3<f32>( q,  -q,    0.0), abs(sin(t*1.60+ph+1.5))   * 0.18 * s));
+    d = min(d, sh_spike(lp, seg, r, vec3<f32>( q,   0.0,  q  ), abs(sin(t*2.00+ph+2.2))   * 0.17 * s));
+    d = min(d, sh_spike(lp, seg, r, vec3<f32>(0.0, -q,    q  ), abs(sin(t*1.70+ph+2.9))   * 0.15 * s));
+    if order < 3u { return d; }
+
+    // l=3 — 7 cube-corner spikes (c = 1/√3)
+    let c = 0.57735;
+    d = min(d, sh_spike(lp, seg, r, vec3<f32>( c,   c,   c  ), abs(sin(t*2.40+ph))        * 0.13 * s));
+    d = min(d, sh_spike(lp, seg, r, vec3<f32>( c,  -c,   c  ), abs(sin(t*2.70+ph+0.4))    * 0.12 * s));
+    d = min(d, sh_spike(lp, seg, r, vec3<f32>(-c,   c,   c  ), abs(sin(t*2.50+ph+0.9))    * 0.12 * s));
+    d = min(d, sh_spike(lp, seg, r, vec3<f32>(-c,  -c,   c  ), abs(sin(t*2.90+ph+1.4))    * 0.11 * s));
+    d = min(d, sh_spike(lp, seg, r, vec3<f32>( c,   c,  -c  ), abs(sin(t*2.60+ph+1.9))    * 0.11 * s));
+    d = min(d, sh_spike(lp, seg, r, vec3<f32>(-c,   c,  -c  ), abs(sin(t*2.80+ph+2.5))    * 0.10 * s));
+    d = min(d, sh_spike(lp, seg, r, vec3<f32>( c,  -c,  -c  ), abs(sin(t*3.00+ph+3.1))    * 0.09 * s));
+
+    return d;
+}
+
+// kind 15 — SH Fourier Snake: segments with per-segment SH deformation and LOD-based vector spikes.
+// LOD is per segment: approach a segment to unlock higher SH orders and see its Fourier vectors appear.
+fn sdf_snake_sh(p: vec3<f32>, prim: SdfPrimitive) -> f32 {
+    let lp = p - prim.center;
+    let r  = prim.half_ext.x;
+    let t  = u_time.time;
+
+    let b = snake_bound(lp, r);
+    if snake_bound_early(b, r) { return b; }
+
+    let base = snake_base(prim.kind);  // kind=15 → base=60
+    let k    = r * 0.55;
+    var d    = 1e9;
+
+    for (var i = 0u; i < 12u; i++) {
+        let c   = snake_segs[base + i].xy;
+        let seg = vec3<f32>(c.x, c.y, 0.0);
+        let ph  = f32(i) * 0.52;
+
+        // Per-segment camera distance → SH order (LOD)
+        let seg_world     = prim.center + seg;
+        let cam_seg_dist  = length(camera.view_pos.xyz - seg_world);
+        let order         = sh_lod_order(cam_seg_dist / max(r, 0.001));
+
+        // SH-deformed sphere SDF with Lipschitz correction scaled by order
+        let rel  = lp - seg;
+        let dist = length(rel);
+        var seg_d: f32;
+        if dist < 1e-6 {
+            seg_d = -r;
+        } else {
+            let dir    = rel / dist;
+            let deform = sh_deform_frac(dir, order, t, ph);
+            let r_eff  = r * max(1.0 + deform, 0.15);
+            // Lipschitz correction: l=1 adds ~2.5×, l=2 ~4×, l=3 ~6× gradient
+            var corr = 1.0;
+            if order >= 1u { corr = 2.5; }
+            if order >= 2u { corr = 4.0; }
+            if order >= 3u { corr = 6.0; }
+            seg_d = (dist - r_eff) / corr;
+        }
+        d = smin(d, seg_d, k);
+
+        // Vector spikes appear as LOD increases (order ≥ 1)
+        if order >= 1u {
+            let spk = sdf_sh_vectors(lp, seg, r, order, t, ph);
+            d = smin(d, spk, k * 0.25);
+        }
+    }
+    return d;
+}
+
 fn sdf_eval(p: vec3<f32>, prim: SdfPrimitive) -> f32 {
     if prim.kind == 0u  { return sdf_sphere(p, prim); }
     if prim.kind == 2u  { return sdf_plane(p, prim); }
@@ -226,6 +370,7 @@ fn sdf_eval(p: vec3<f32>, prim: SdfPrimitive) -> f32 {
     if prim.kind == 12u { return sdf_snake_s3(p, prim); }
     if prim.kind == 13u { return sdf_snake_s4(p, prim); }
     if prim.kind == 14u { return sdf_snake_s5(p, prim); }
+    if prim.kind == 15u { return sdf_snake_sh(p, prim); }
     return sdf_box(p, prim);
 }
 

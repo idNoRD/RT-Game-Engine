@@ -175,7 +175,7 @@ struct State<'a> {
     fps: u32,
     start_time: Instant,
     max_march_steps: u32,
-    current_segs: [[f32; 4]; 60],
+    current_segs: [[f32; 4]; 72],
     debug_composite_buf: Option<wgpu::Buffer>,
     march_debug: Option<MarchDebugResult>,
     global_texture_register: HashMap<String, usize>,
@@ -484,7 +484,7 @@ impl<'a> State<'a> {
             fps: 60,
             start_time: Instant::now(),
             max_march_steps: 96,
-            current_segs: [[0.0f32; 4]; 60],
+            current_segs: [[0.0f32; 4]; 72],
             debug_composite_buf: None,
             march_debug: None,
             global_texture_register,
@@ -867,7 +867,7 @@ impl<'a> State<'a> {
         if !self.sdf_primitives.is_empty() {
             let r = self.sdf_primitives[0].half_ext[0];
             let t = elapsed;
-            let mut segs = [[0.0f32; 4]; 60];
+            let mut segs = [[0.0f32; 4]; 72];
             for i in 0..12usize {
                 let cx = (i as f32 - 5.5) * r * 1.5;
                 // S1 static
@@ -881,6 +881,8 @@ impl<'a> State<'a> {
                 // S5 phase-delayed secondary motion; .z stores y-velocity for hair droop physics
                 let s5_angle = cx * 1.5 + t * 3.0 - i as f32 * 0.1;
                 segs[48 + i] = [cx, s5_angle.sin() * r * 1.5, s5_angle.cos() * r * 1.5 * 3.0, 0.0];
+                // S6 SH Fourier snake — same sine wave as S2
+                segs[60 + i] = [cx, (cx * 0.7 + t).sin() * r * 1.5, 0.0, 0.0];
             }
             self.queue.write_buffer(&self.sdf_compositor.snake_segs_buf, 0, bytemuck::cast_slice(&segs));
             self.current_segs = segs;
@@ -1565,6 +1567,14 @@ impl<'a> State<'a> {
                 color:    [0.6, 0.2, 0.9],
                 metallic: 0.7,
             },
+            GpuSdfPrimitive {
+                center:   [0.0, 1.0, 85.0],
+                kind:     15,
+                half_ext: [snake_r, 0.0, 0.0],
+                roughness: 0.15,
+                color:    [1.0, 0.55, 0.05],
+                metallic: 0.4,
+            },
         ];
         self.ray_tracing.sdf_buffer = self.device.create_buffer_init(
             &wgpu::util::BufferInitDescriptor {
@@ -1905,6 +1915,7 @@ impl<'a> State<'a> {
                                             12 => "Snake S3 — head tracking",
                                             13 => "Snake S4 — capsules",
                                             14 => "Snake S5 — secondary motion",
+                                            15 => "Snake S6 — SH Fourier LOD",
                                             _  => "Unknown",
                                         }
                                     } else { "?" };
@@ -2066,7 +2077,7 @@ fn cpu_sdf_capsule(p: [f32; 3], a: [f32; 3], b: [f32; 3], r: f32) -> f32 {
     v3_len(v3_sub(p, q)) - r
 }
 
-fn cpu_sdf_eval(p: [f32; 3], prim: &GpuSdfPrimitive, segs: &[[f32; 4]; 60]) -> f32 {
+fn cpu_sdf_eval(p: [f32; 3], prim: &GpuSdfPrimitive, segs: &[[f32; 4]; 72]) -> f32 {
     let c = [prim.center[0], prim.center[1], prim.center[2]];
     match prim.kind {
         0 => v3_len(v3_sub(p, c)) - prim.half_ext[0],
@@ -2074,7 +2085,7 @@ fn cpu_sdf_eval(p: [f32; 3], prim: &GpuSdfPrimitive, segs: &[[f32; 4]; 60]) -> f
             let n = v3_norm(c);
             v3_dot(p, n) - prim.half_ext[0]
         }
-        10..=14 => {
+        10..=15 => {
             let lp = v3_sub(p, c);
             let r = prim.half_ext[0];
             let bound = v3_len(lp) - r * 10.0;
@@ -2126,7 +2137,7 @@ fn cpu_sdf_eval(p: [f32; 3], prim: &GpuSdfPrimitive, segs: &[[f32; 4]; 60]) -> f
     }
 }
 
-fn cpu_scene_sdf(p: [f32; 3], prims: &[GpuSdfPrimitive], segs: &[[f32; 4]; 60]) -> f32 {
+fn cpu_scene_sdf(p: [f32; 3], prims: &[GpuSdfPrimitive], segs: &[[f32; 4]; 72]) -> f32 {
     prims.iter().fold(1e9f32, |d, prim| d.min(cpu_sdf_eval(p, prim, segs)))
 }
 
@@ -2153,7 +2164,7 @@ fn run_march_debug(
     origin: [f32; 3],
     dir: [f32; 3],
     prims: &[GpuSdfPrimitive],
-    segs: &[[f32; 4]; 60],
+    segs: &[[f32; 4]; 72],
     max_steps: u32,
 ) -> MarchDebugResult {
     let t0 = Instant::now();

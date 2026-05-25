@@ -1272,7 +1272,7 @@ impl SdfCompositor {
         // 5 snakes × 12 segments × vec4<f32>: CPU-precomputed positions, no sin() on GPU
         let snake_segs_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("snake segment positions"),
-            contents: bytemuck::cast_slice(&[[0.0f32; 4]; 60]),
+            contents: bytemuck::cast_slice(&[[0.0f32; 4]; 72]),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
