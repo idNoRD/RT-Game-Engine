@@ -1266,7 +1266,7 @@ impl SdfCompositor {
         ];
         let time_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("SDF time uniform"),
-            contents: bytemuck::bytes_of(&0.0f32),
+            contents: bytemuck::cast_slice(&[0u32; 2]),  // [time as f32 bits, max_steps u32]
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         // 5 snakes × 12 segments × vec4<f32>: CPU-precomputed positions, no sin() on GPU
@@ -1400,6 +1400,28 @@ impl SdfCompositor {
                 ],
             }),
         ]);
+    }
+
+    pub fn update_sdf_group0(
+        &mut self,
+        device: &wgpu::Device,
+        camera_buf: &wgpu::Buffer,
+        sdf_buf: &wgpu::Buffer,
+        lights_buf: &wgpu::Buffer,
+    ) {
+        if let Some(ref mut bindings) = self.bind_group {
+            bindings[0] = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("SDF Group 0"),
+                layout: &self.layouts[0],
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: camera_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: sdf_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: lights_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: self.time_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: self.snake_segs_buf.as_entire_binding() },
+                ],
+            });
+        }
     }
 
     pub fn dispatch(&self, encoder: &mut wgpu::CommandEncoder, width: u32, height: u32) {

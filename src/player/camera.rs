@@ -21,9 +21,9 @@ pub struct Jump {
 #[derive(Debug, Copy, Clone, Pod, Zeroable)]
 pub struct CameraUniform {
     pub view_proj: [[f32; 4]; 4],
-    view_pos: [f32; 4],
-    view: [[f32; 4]; 4],
-    inv_proj: [[f32; 4]; 4],
+    pub view_pos: [f32; 4],
+    pub view: [[f32; 4]; 4],
+    pub inv_proj: [[f32; 4]; 4],
     pub inv_view: [[f32; 4]; 4],
 }
 pub struct CameraController {

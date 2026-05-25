@@ -25,7 +25,11 @@ struct Light {
 @group(0) @binding(0) var<uniform> camera: CameraUniform;
 @group(0) @binding(1) var<storage, read> sdf_primitives: array<SdfPrimitive>;
 @group(0) @binding(2) var<storage, read> lights: array<Light>;
-@group(0) @binding(3) var<uniform> u_time: f32;
+struct TimeMeta {
+    time:      f32,
+    max_steps: u32,
+}
+@group(0) @binding(3) var<uniform> u_time: TimeMeta;
 // 5 snakes × 12 segments: (cx, cy, 0, 0) in primitive-local space, computed each frame on CPU
 @group(0) @binding(4) var<storage, read> snake_segs: array<vec4<f32>>;
 @group(1) @binding(0) var depth_texture: texture_depth_2d;
@@ -322,7 +326,7 @@ fn sdf_composite(@builtin(global_invocation_id) id: vec3<u32>) {
     var t = 0.01;
     var hit = false;
     var hit_pos = vec3<f32>(0.0);
-    for (var step = 0u; step < 96u; step++) {
+    for (var step = 0u; step < u_time.max_steps; step++) {
         if t >= t_max { break; }
         let p = ray_origin + ray_dir * t;
         let d = scene_sdf(p);

@@ -102,6 +102,23 @@ struct GraphicsSettings {
     upscale: u32,
     reflection_pass: u32,
 }
+struct MarchStep {
+    pos: [f32; 3],
+    sdf_val: f32,
+    t: f32,
+}
+
+struct MarchDebugResult {
+    steps: Vec<MarchStep>,
+    hit: bool,
+    hit_prim_idx: Option<usize>,
+    ray_origin: [f32; 3],
+    ray_dir: [f32; 3],
+    t_final: f32,
+    cpu_us: u64,
+    step_count: u32,
+}
+
 struct Gui {
     context: egui::Context,
     state: egui::RawInput,
@@ -157,6 +174,10 @@ struct State<'a> {
     sky: CubeTexture,
     fps: u32,
     start_time: Instant,
+    max_march_steps: u32,
+    current_segs: [[f32; 4]; 60],
+    debug_composite_buf: Option<wgpu::Buffer>,
+    march_debug: Option<MarchDebugResult>,
     global_texture_register: HashMap<String, usize>,
     global_texture_pool: Vec<Material>,
 }
@@ -462,6 +483,10 @@ impl<'a> State<'a> {
             sky,
             fps: 60,
             start_time: Instant::now(),
+            max_march_steps: 96,
+            current_segs: [[0.0f32; 4]; 60],
+            debug_composite_buf: None,
+            march_debug: None,
             global_texture_register,
             global_texture_pool,
         }
@@ -835,7 +860,8 @@ impl<'a> State<'a> {
             bytemuck::cast_slice(&[self.world.camera_uniform]),
         );
         let elapsed = self.start_time.elapsed().as_secs_f32();
-        self.queue.write_buffer(&self.sdf_compositor.time_buf, 0, bytemuck::bytes_of(&elapsed));
+        let time_data = [elapsed.to_bits(), self.max_march_steps];
+        self.queue.write_buffer(&self.sdf_compositor.time_buf, 0, bytemuck::cast_slice(&time_data));
         // Precompute snake segment positions on CPU — eliminates all sin() from the GPU march loop.
         // sin() is only a function of time (not of ray position), so it's identical for every pixel.
         if !self.sdf_primitives.is_empty() {
@@ -856,6 +882,7 @@ impl<'a> State<'a> {
                 segs[48 + i] = [cx, (cx * 1.5 + t * 3.0 - i as f32 * 0.1).sin() * r * 1.5, 0.0, 0.0];
             }
             self.queue.write_buffer(&self.sdf_compositor.snake_segs_buf, 0, bytemuck::cast_slice(&segs));
+            self.current_segs = segs;
         }
         //light:
         let the_sun = &self.world.sun;
@@ -1605,6 +1632,7 @@ impl<'a> State<'a> {
         }
         let mut new_reflections: Option<u32> = None;
         let mut new_shadows: Option<u32> = None;
+        let mut clear_debug = false;
         let full_output = gui.context.run(gui.state.take(), |ctx| {
             egui::Window::new("Debug UI").show(ctx, |ui| {
                 let mut refl_level: f32 = self.graphics.reflections as f32;
@@ -1630,6 +1658,10 @@ impl<'a> State<'a> {
                 }
                 ui.label("");
                 ui.label(format!("FPS: {}", self.fps));
+                ui.add(
+                    egui::Slider::new(&mut self.max_march_steps, 1..=512)
+                        .text("Max march steps"),
+                );
                 ui.label("");
                 ui.label("Key Binds:");
                 ui.label("Tab: Change cursor visibility");
@@ -1837,8 +1869,84 @@ impl<'a> State<'a> {
                         bytemuck::cast_slice(&self.sdf_primitives),
                     );
                 }
+
+                if let Some(ref debug) = self.march_debug {
+                    ui.separator();
+                    egui::CollapsingHeader::new("Ray March Debug")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.label(format!(
+                                "Steps: {}  |  CPU time: {} µs",
+                                debug.step_count, debug.cpu_us
+                            ));
+                            ui.label(format!(
+                                "Origin: ({:.2}, {:.2}, {:.2})",
+                                debug.ray_origin[0], debug.ray_origin[1], debug.ray_origin[2]
+                            ));
+                            ui.label(format!(
+                                "Dir:    ({:.3}, {:.3}, {:.3})",
+                                debug.ray_dir[0], debug.ray_dir[1], debug.ray_dir[2]
+                            ));
+                            if debug.hit {
+                                let hp = debug.steps.last().map(|s| s.pos).unwrap_or([0.0; 3]);
+                                ui.label(egui::RichText::new(format!(
+                                    "HIT  t={:.3}  pos=({:.2},{:.2},{:.2})",
+                                    debug.t_final, hp[0], hp[1], hp[2]
+                                )).color(egui::Color32::YELLOW));
+                                if let Some(idx) = debug.hit_prim_idx {
+                                    let kind_name = if idx < self.sdf_primitives.len() {
+                                        match self.sdf_primitives[idx].kind {
+                                            0  => "Sphere",
+                                            1  => "Box",
+                                            2  => "Plane",
+                                            10 => "Snake S1 — static",
+                                            11 => "Snake S2 — wiggle",
+                                            12 => "Snake S3 — head tracking",
+                                            13 => "Snake S4 — capsules",
+                                            14 => "Snake S5 — secondary motion",
+                                            _  => "Unknown",
+                                        }
+                                    } else { "?" };
+                                    ui.label(format!("Prim #{}: {}", idx, kind_name));
+                                }
+                            } else {
+                                ui.label(egui::RichText::new("MISS (no hit in 96 steps)").color(egui::Color32::RED));
+                            }
+                            ui.separator();
+                            ui.label("Steps (scroll to see all):");
+                            egui::ScrollArea::vertical()
+                                .id_salt("march_steps_scroll")
+                                .max_height(180.0)
+                                .show(ui, |ui| {
+                                    for (i, step) in debug.steps.iter().enumerate() {
+                                        let is_hit = debug.hit && i + 1 == debug.step_count as usize;
+                                        let color = if is_hit {
+                                            egui::Color32::YELLOW
+                                        } else {
+                                            let frac = i as f32 / debug.steps.len().max(1) as f32;
+                                            egui::Color32::from_rgb(
+                                                (55.0 + frac * 200.0) as u8,
+                                                55,
+                                                (255.0 - frac * 200.0) as u8,
+                                            )
+                                        };
+                                        ui.colored_label(color, format!(
+                                            "#{:02} t={:.3} sdf={:+.4}  ({:.1},{:.1},{:.1})",
+                                            i, step.t, step.sdf_val,
+                                            step.pos[0], step.pos[1], step.pos[2]
+                                        ));
+                                    }
+                                });
+                            if ui.button("Clear Debug").clicked() {
+                                clear_debug = true;
+                            }
+                        });
+                }
             });
         });
+        if clear_debug {
+            self.clear_march_debug();
+        }
         let paint_jobs = gui.context.tessellate(full_output.shapes, pixels_per_point);
         let screen_desc = ScreenDescriptor {
             size_in_pixels: [
@@ -1886,6 +1994,225 @@ impl<'a> State<'a> {
             gui.renderer.free_texture(id);
         }
     }
+
+    fn trigger_march_debug(&mut self, px: f64, py: f64) {
+        let (w, h) = self.window.get_size();
+        let (origin, dir) = pixel_to_ray(
+            &self.world.camera_uniform, px, py, w as u32, h as u32,
+        );
+        let result = run_march_debug(origin, dir, &self.sdf_primitives, &self.current_segs, self.max_march_steps);
+        let debug_spheres = march_steps_to_spheres(&result);
+        let combined: Vec<GpuSdfPrimitive> = self.sdf_primitives.iter()
+            .chain(debug_spheres.iter())
+            .cloned()
+            .collect();
+        let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("combined SDF + debug"),
+            contents: bytemuck::cast_slice(&combined),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        self.sdf_compositor.update_sdf_group0(
+            &self.device,
+            &self.world.camera_buffer,
+            &buf,
+            &self.world.light_buf,
+        );
+        self.debug_composite_buf = Some(buf);
+        self.march_debug = Some(result);
+    }
+
+    fn clear_march_debug(&mut self) {
+        self.march_debug = None;
+        self.debug_composite_buf = None;
+        self.sdf_compositor.update_sdf_group0(
+            &self.device,
+            &self.world.camera_buffer,
+            &self.ray_tracing.sdf_buffer,
+            &self.world.light_buf,
+        );
+    }
+}
+
+fn v3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0]-b[0], a[1]-b[1], a[2]-b[2]] }
+fn v3_dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0]*b[0] + a[1]*b[1] + a[2]*b[2] }
+fn v3_len(a: [f32; 3]) -> f32 { v3_dot(a, a).sqrt() }
+fn v3_norm(a: [f32; 3]) -> [f32; 3] {
+    let l = v3_len(a);
+    if l < 1e-10 { return [0.0; 3]; }
+    [a[0]/l, a[1]/l, a[2]/l]
+}
+
+// Column-major matrix (cgmath convention): m[col][row]. Multiply M * v.
+fn mat4_mul_vec4(m: &[[f32; 4]; 4], v: [f32; 4]) -> [f32; 4] {
+    [
+        m[0][0]*v[0] + m[1][0]*v[1] + m[2][0]*v[2] + m[3][0]*v[3],
+        m[0][1]*v[0] + m[1][1]*v[1] + m[2][1]*v[2] + m[3][1]*v[3],
+        m[0][2]*v[0] + m[1][2]*v[1] + m[2][2]*v[2] + m[3][2]*v[3],
+        m[0][3]*v[0] + m[1][3]*v[1] + m[2][3]*v[2] + m[3][3]*v[3],
+    ]
+}
+
+fn cpu_smin(a: f32, b: f32, k: f32) -> f32 {
+    let h = ((k - (a - b).abs()) / k).max(0.0);
+    a.min(b) - h * h * k * 0.25
+}
+
+fn cpu_sdf_capsule(p: [f32; 3], a: [f32; 3], b: [f32; 3], r: f32) -> f32 {
+    let ab = v3_sub(b, a);
+    let ap = v3_sub(p, a);
+    let t = (v3_dot(ap, ab) / v3_dot(ab, ab).max(1e-10)).clamp(0.0, 1.0);
+    let q = [a[0]+ab[0]*t, a[1]+ab[1]*t, a[2]+ab[2]*t];
+    v3_len(v3_sub(p, q)) - r
+}
+
+fn cpu_sdf_eval(p: [f32; 3], prim: &GpuSdfPrimitive, segs: &[[f32; 4]; 60]) -> f32 {
+    let c = [prim.center[0], prim.center[1], prim.center[2]];
+    match prim.kind {
+        0 => v3_len(v3_sub(p, c)) - prim.half_ext[0],
+        2 => {
+            let n = v3_norm(c);
+            v3_dot(p, n) - prim.half_ext[0]
+        }
+        10..=14 => {
+            let lp = v3_sub(p, c);
+            let r = prim.half_ext[0];
+            let bound = v3_len(lp) - r * 10.0;
+            if bound > r { return bound; }
+            let base = (prim.kind - 10) as usize * 12;
+            match prim.kind {
+                10 | 11 | 12 => {
+                    let k = r * 0.6;
+                    let limit = if prim.kind == 12 { 11usize } else { 12 };
+                    let mut d = 1e9f32;
+                    for i in 0..limit {
+                        let s = segs[base + i];
+                        d = cpu_smin(d, v3_len(v3_sub(lp, [s[0], s[1], 0.0])) - r, k);
+                    }
+                    if prim.kind == 12 {
+                        let p10 = [segs[base+10][0], segs[base+10][1], 0.0f32];
+                        let p11 = [segs[base+11][0], segs[base+11][1], 0.0f32];
+                        let vel = v3_norm(v3_sub(p11, p10));
+                        let head_end = [p11[0]+vel[0]*r*1.4, p11[1]+vel[1]*r*1.4, p11[2]+vel[2]*r*1.4];
+                        d = cpu_smin(d, cpu_sdf_capsule(lp, p11, head_end, r * 0.85), k);
+                    }
+                    d
+                }
+                _ => {
+                    let k = r * 0.4;
+                    let mut d = 1e9f32;
+                    let mut ca = [segs[base][0], segs[base][1], 0.0f32];
+                    for i in 1..12 {
+                        let cb = [segs[base+i][0], segs[base+i][1], 0.0f32];
+                        d = cpu_smin(d, cpu_sdf_capsule(lp, ca, cb, r), k);
+                        ca = cb;
+                    }
+                    d
+                }
+            }
+        }
+        _ => {
+            let lp = v3_sub(p, c);
+            let q = [
+                (lp[0].abs() - prim.half_ext[0]).max(0.0),
+                (lp[1].abs() - prim.half_ext[1]).max(0.0),
+                (lp[2].abs() - prim.half_ext[2]).max(0.0),
+            ];
+            v3_len(q) + (lp[0].abs() - prim.half_ext[0])
+                .max(lp[1].abs() - prim.half_ext[1])
+                .max(lp[2].abs() - prim.half_ext[2])
+                .min(0.0)
+        }
+    }
+}
+
+fn cpu_scene_sdf(p: [f32; 3], prims: &[GpuSdfPrimitive], segs: &[[f32; 4]; 60]) -> f32 {
+    prims.iter().fold(1e9f32, |d, prim| d.min(cpu_sdf_eval(p, prim, segs)))
+}
+
+fn pixel_to_ray(
+    cam: &CameraUniform,
+    px: f64,
+    py: f64,
+    w: u32,
+    h: u32,
+) -> ([f32; 3], [f32; 3]) {
+    let nx = (px as f32 + 0.5) / w as f32 * 2.0 - 1.0;
+    let ny = 1.0 - (py as f32 + 0.5) / h as f32 * 2.0;
+    let near = mat4_mul_vec4(&cam.inv_view, mat4_mul_vec4(&cam.inv_proj, [nx, ny, 0.0, 1.0]));
+    let far  = mat4_mul_vec4(&cam.inv_view, mat4_mul_vec4(&cam.inv_proj, [nx, ny, 1.0, 1.0]));
+    let nw = near[3];
+    let fw = far[3];
+    let np = [near[0]/nw, near[1]/nw, near[2]/nw];
+    let fp = [far[0]/fw,  far[1]/fw,  far[2]/fw];
+    let origin = [cam.view_pos[0], cam.view_pos[1], cam.view_pos[2]];
+    (origin, v3_norm(v3_sub(fp, np)))
+}
+
+fn run_march_debug(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    prims: &[GpuSdfPrimitive],
+    segs: &[[f32; 4]; 60],
+    max_steps: u32,
+) -> MarchDebugResult {
+    let t0 = Instant::now();
+    let mut steps: Vec<MarchStep> = Vec::with_capacity(max_steps as usize);
+    let mut t = 0.01f32;
+    let t_max = 500.0f32;
+    let mut hit = false;
+    let mut hit_prim_idx = None;
+    for _ in 0..max_steps {
+        if t >= t_max { break; }
+        let p = [origin[0]+dir[0]*t, origin[1]+dir[1]*t, origin[2]+dir[2]*t];
+        let d = cpu_scene_sdf(p, prims, segs);
+        steps.push(MarchStep { pos: p, sdf_val: d, t });
+        if d < 0.001 {
+            hit = true;
+            hit_prim_idx = prims.iter().enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    cpu_sdf_eval(p, a, segs)
+                        .partial_cmp(&cpu_sdf_eval(p, b, segs))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i);
+            break;
+        }
+        t += d.max(0.001);
+    }
+    let cpu_us = t0.elapsed().as_micros() as u64;
+    let step_count = steps.len() as u32;
+    MarchDebugResult {
+        steps,
+        hit,
+        hit_prim_idx,
+        ray_origin: origin,
+        ray_dir: dir,
+        t_final: t,
+        cpu_us,
+        step_count,
+    }
+}
+
+fn march_steps_to_spheres(result: &MarchDebugResult) -> Vec<GpuSdfPrimitive> {
+    let n = result.steps.len();
+    result.steps.iter().enumerate().map(|(i, step)| {
+        let is_hit = result.hit && i + 1 == n;
+        let (r, g, b) = if is_hit {
+            (1.0f32, 1.0, 0.0)
+        } else {
+            let frac = i as f32 / n.max(1) as f32;
+            (0.1 + frac * 0.9, 0.1, 0.9 - frac * 0.8)
+        };
+        let radius = if is_hit { 0.08 } else { step.sdf_val.abs().clamp(0.04, 1.5) };
+        GpuSdfPrimitive {
+            center: step.pos,
+            kind: 0,
+            half_ext: [radius, 0.0, 0.0],
+            roughness: 0.5,
+            color: [r, g, b],
+            metallic: 0.0,
+        }
+    }).collect()
 }
 
 fn print_key_binds() {
@@ -1997,11 +2324,19 @@ async fn main() {
         glfw_handle.poll_events();
         for (_, event) in glfw::flush_messages(&events) {
             match event {
-                WindowEvent::MouseButton(_, action, _) => {
-                    println!("clicked");
+                WindowEvent::MouseButton(btn, action, _) => {
+                    if btn == glfw::MouseButton::Button1 && action == glfw::Action::Press {
+                        let (px, py) = match state.window.get_cursor_mode() {
+                            glfw::CursorMode::Disabled => {
+                                let (w, h) = state.window.get_size();
+                                (w as f64 / 2.0, h as f64 / 2.0)
+                            }
+                            _ => state.window.get_cursor_pos(),
+                        };
+                        state.trigger_march_debug(px, py);
+                    }
                     if render_ui {
                         let pressed = action == glfw::Action::Press;
-
                         let cursor_pos = state.window.get_cursor_pos();
                         gui.state.events.push(egui::Event::PointerButton {
                             pos: egui::pos2(cursor_pos.0 as f32, cursor_pos.1 as f32),
