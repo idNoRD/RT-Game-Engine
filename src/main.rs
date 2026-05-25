@@ -156,6 +156,7 @@ struct State<'a> {
     reflections: Probe,
     sky: CubeTexture,
     fps: u32,
+    start_time: Instant,
     global_texture_register: HashMap<String, usize>,
     global_texture_pool: Vec<Material>,
 }
@@ -460,6 +461,7 @@ impl<'a> State<'a> {
             reflections,
             sky,
             fps: 60,
+            start_time: Instant::now(),
             global_texture_register,
             global_texture_pool,
         }
@@ -832,6 +834,29 @@ impl<'a> State<'a> {
             0,
             bytemuck::cast_slice(&[self.world.camera_uniform]),
         );
+        let elapsed = self.start_time.elapsed().as_secs_f32();
+        self.queue.write_buffer(&self.sdf_compositor.time_buf, 0, bytemuck::bytes_of(&elapsed));
+        // Precompute snake segment positions on CPU — eliminates all sin() from the GPU march loop.
+        // sin() is only a function of time (not of ray position), so it's identical for every pixel.
+        if !self.sdf_primitives.is_empty() {
+            let r = self.sdf_primitives[0].half_ext[0];
+            let t = elapsed;
+            let mut segs = [[0.0f32; 4]; 60];
+            for i in 0..12usize {
+                let cx = (i as f32 - 5.5) * r * 1.5;
+                // S1 static
+                segs[i]      = [cx, 0.0, 0.0, 0.0];
+                // S2 wiggle
+                segs[12 + i] = [cx, (cx * 0.7 + t).sin() * r * 1.5, 0.0, 0.0];
+                // S3 head tracking (same wave as S2)
+                segs[24 + i] = [cx, (cx * 0.7 + t).sin() * r * 1.5, 0.0, 0.0];
+                // S4 capsules (same wave)
+                segs[36 + i] = [cx, (cx * 0.7 + t).sin() * r * 1.5, 0.0, 0.0];
+                // S5 phase-delayed secondary motion
+                segs[48 + i] = [cx, (cx * 1.5 + t * 3.0 - i as f32 * 0.1).sin() * r * 1.5, 0.0, 0.0];
+            }
+            self.queue.write_buffer(&self.sdf_compositor.snake_segs_buf, 0, bytemuck::cast_slice(&segs));
+        }
         //light:
         let the_sun = &self.world.sun;
         let mut old_pos: [f32; 3] = [0.0, 0.0, 0.0];
@@ -1469,23 +1494,48 @@ impl<'a> State<'a> {
             &bvh_nodes,
         );
 
-        // Define SDF primitives for the experiment
+        // Snake SDF tutorial — 5 steps visible simultaneously, spaced 15 units apart in Z
+        let snake_r = 0.55_f32;
         let sdf_primitives = vec![
             GpuSdfPrimitive {
-                center:   [5.0, 1.5, 5.0],
-                kind:     0,
-                half_ext: [1.5, 1.5, 1.5],
-                roughness: 0.05,
-                color:    [0.8, 0.3, 0.1],
-                metallic: 0.9,
+                center:   [0.0, 1.0, 10.0],
+                kind:     10,
+                half_ext: [snake_r, 0.0, 0.0],
+                roughness: 0.3,
+                color:    [0.2, 0.8, 0.3],
+                metallic: 0.1,
             },
             GpuSdfPrimitive {
-                center:   [-4.0, 1.0, -4.0],
-                kind:     1,
-                half_ext: [1.0, 1.0, 1.0],
-                roughness: 0.7,
-                color:    [0.2, 0.5, 0.9],
-                metallic: 0.0,
+                center:   [0.0, 1.0, 25.0],
+                kind:     11,
+                half_ext: [snake_r, 0.0, 0.0],
+                roughness: 0.3,
+                color:    [0.3, 0.6, 0.9],
+                metallic: 0.1,
+            },
+            GpuSdfPrimitive {
+                center:   [0.0, 1.0, 40.0],
+                kind:     12,
+                half_ext: [snake_r, 0.0, 0.0],
+                roughness: 0.2,
+                color:    [0.9, 0.7, 0.1],
+                metallic: 0.3,
+            },
+            GpuSdfPrimitive {
+                center:   [0.0, 1.0, 55.0],
+                kind:     13,
+                half_ext: [snake_r, 0.0, 0.0],
+                roughness: 0.15,
+                color:    [0.8, 0.2, 0.4],
+                metallic: 0.5,
+            },
+            GpuSdfPrimitive {
+                center:   [0.0, 1.0, 70.0],
+                kind:     14,
+                half_ext: [snake_r, 0.0, 0.0],
+                roughness: 0.1,
+                color:    [0.6, 0.2, 0.9],
+                metallic: 0.7,
             },
         ];
         self.ray_tracing.sdf_buffer = self.device.create_buffer_init(
@@ -1710,36 +1760,64 @@ impl<'a> State<'a> {
                     });
                 let mut sdf_changed = false;
                 for (idx, prim) in self.sdf_primitives.iter_mut().enumerate() {
-                    let header = if prim.kind == 0 {
-                        format!("Sphere {}", idx)
-                    } else {
-                        format!("Box {}", idx)
+                    let header = match prim.kind {
+                        0  => format!("Sphere {}", idx),
+                        2  => format!("Plane {}", idx),
+                        10 => format!("Snake S1 — static spheres ({})", idx),
+                        11 => format!("Snake S2 — wiggle ({})", idx),
+                        12 => format!("Snake S3 — head tracking ({})", idx),
+                        13 => format!("Snake S4 — capsules ({})", idx),
+                        14 => format!("Snake S5 — secondary motion ({})", idx),
+                        _  => format!("Box {}", idx),
                     };
                     ui.collapsing(header, |ui| {
+                        let type_label = match prim.kind {
+                            0  => "Sphere", 2 => "Plane",
+                            10 => "Snake S1", 11 => "Snake S2", 12 => "Snake S3",
+                            13 => "Snake S4", 14 => "Snake S5",
+                            _  => "Box",
+                        };
                         egui::ComboBox::from_label(format!("Type##{}", idx))
-                            .selected_text(if prim.kind == 0 { "Sphere" } else { "Box" })
+                            .selected_text(type_label)
                             .show_ui(ui, |ui| {
-                                if ui.selectable_label(prim.kind == 0, "Sphere").clicked() {
-                                    prim.kind = 0;
-                                    sdf_changed = true;
-                                }
-                                if ui.selectable_label(prim.kind == 1, "Box").clicked() {
-                                    prim.kind = 1;
-                                    sdf_changed = true;
-                                }
+                                if ui.selectable_label(prim.kind == 0, "Sphere").clicked() { prim.kind = 0; sdf_changed = true; }
+                                if ui.selectable_label(prim.kind == 1, "Box").clicked()    { prim.kind = 1; sdf_changed = true; }
+                                if ui.selectable_label(prim.kind == 2, "Plane").clicked()  { prim.kind = 2; sdf_changed = true; }
+                                ui.separator();
+                                if ui.selectable_label(prim.kind == 10, "Snake S1 — static").clicked()          { prim.kind = 10; sdf_changed = true; }
+                                if ui.selectable_label(prim.kind == 11, "Snake S2 — wiggle").clicked()           { prim.kind = 11; sdf_changed = true; }
+                                if ui.selectable_label(prim.kind == 12, "Snake S3 — head tracking").clicked()    { prim.kind = 12; sdf_changed = true; }
+                                if ui.selectable_label(prim.kind == 13, "Snake S4 — capsules").clicked()         { prim.kind = 13; sdf_changed = true; }
+                                if ui.selectable_label(prim.kind == 14, "Snake S5 — secondary motion").clicked() { prim.kind = 14; sdf_changed = true; }
                             });
 
-                        ui.label("Position");
-                        if ui.add(egui::Slider::new(&mut prim.center[0], -50.0..=50.0).text("X")).changed() { sdf_changed = true; }
-                        if ui.add(egui::Slider::new(&mut prim.center[1], -50.0..=50.0).text("Y")).changed() { sdf_changed = true; }
-                        if ui.add(egui::Slider::new(&mut prim.center[2], -50.0..=50.0).text("Z")).changed() { sdf_changed = true; }
+                        if prim.kind == 2 {
+                            ui.label("Normal (will be normalized)");
+                            if ui.add(egui::Slider::new(&mut prim.center[0], -1.0..=1.0).text("X")).changed() { sdf_changed = true; }
+                            if ui.add(egui::Slider::new(&mut prim.center[1], -1.0..=1.0).text("Y")).changed() { sdf_changed = true; }
+                            if ui.add(egui::Slider::new(&mut prim.center[2], -1.0..=1.0).text("Z")).changed() { sdf_changed = true; }
+                            ui.label("Offset");
+                            if ui.add(egui::Slider::new(&mut prim.half_ext[0], -50.0..=50.0).text("d")).changed() { sdf_changed = true; }
+                        } else if prim.kind >= 10 {
+                            ui.label("Position");
+                            if ui.add(egui::Slider::new(&mut prim.center[0], -50.0..=50.0).text("X")).changed() { sdf_changed = true; }
+                            if ui.add(egui::Slider::new(&mut prim.center[1], -50.0..=50.0).text("Y")).changed() { sdf_changed = true; }
+                            if ui.add(egui::Slider::new(&mut prim.center[2], -100.0..=100.0).text("Z")).changed() { sdf_changed = true; }
+                            ui.label("Segment radius");
+                            if ui.add(egui::Slider::new(&mut prim.half_ext[0], 0.1..=3.0).text("r")).changed() { sdf_changed = true; }
+                        } else {
+                            ui.label("Position");
+                            if ui.add(egui::Slider::new(&mut prim.center[0], -50.0..=50.0).text("X")).changed() { sdf_changed = true; }
+                            if ui.add(egui::Slider::new(&mut prim.center[1], -50.0..=50.0).text("Y")).changed() { sdf_changed = true; }
+                            if ui.add(egui::Slider::new(&mut prim.center[2], -50.0..=50.0).text("Z")).changed() { sdf_changed = true; }
 
-                        ui.label("Size");
-                        let size_x_label = if prim.kind == 0 { "Radius" } else { "X" };
-                        if ui.add(egui::Slider::new(&mut prim.half_ext[0], 0.05..=10.0).text(size_x_label)).changed() { sdf_changed = true; }
-                        if prim.kind == 1 {
-                            if ui.add(egui::Slider::new(&mut prim.half_ext[1], 0.05..=10.0).text("Y")).changed() { sdf_changed = true; }
-                            if ui.add(egui::Slider::new(&mut prim.half_ext[2], 0.05..=10.0).text("Z")).changed() { sdf_changed = true; }
+                            ui.label("Size");
+                            let size_x_label = if prim.kind == 0 { "Radius" } else { "X" };
+                            if ui.add(egui::Slider::new(&mut prim.half_ext[0], 0.05..=10.0).text(size_x_label)).changed() { sdf_changed = true; }
+                            if prim.kind == 1 {
+                                if ui.add(egui::Slider::new(&mut prim.half_ext[1], 0.05..=10.0).text("Y")).changed() { sdf_changed = true; }
+                                if ui.add(egui::Slider::new(&mut prim.half_ext[2], 0.05..=10.0).text("Z")).changed() { sdf_changed = true; }
+                            }
                         }
 
                         ui.label("Material");

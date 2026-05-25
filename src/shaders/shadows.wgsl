@@ -290,6 +290,15 @@ fn ray_sdf_box(ray: Ray, prim: SdfPrimitive, max_t: f32) -> f32 {
     return -1.0;
 }
 
+fn ray_sdf_plane(ray: Ray, prim: SdfPrimitive, max_t: f32) -> f32 {
+    let n = safe_normalize(prim.center);
+    let denom = dot(ray.direction, n);
+    if abs(denom) < 1e-6 { return -1.0; }
+    let t = (prim.half_ext.x - dot(ray.origin, n)) / denom;
+    if t > SHADOW_RAY_MIN_T && t < max_t { return t; }
+    return -1.0;
+}
+
 fn is_light_blocked(ray: Ray, light_pos: vec3<f32>, max: f32) -> vec2<f32> {
 
     for (var i = 0u; i < arrayLength(&global_inst); i++) {
@@ -304,6 +313,8 @@ fn is_light_blocked(ray: Ray, light_pos: vec3<f32>, max: f32) -> vec2<f32> {
         var t = -1.0;
         if prim.kind == 0u {
             t = ray_sdf_sphere(ray, prim, max);
+        } else if prim.kind == 2u {
+            t = ray_sdf_plane(ray, prim, max);
         } else {
             t = ray_sdf_box(ray, prim, max);
         }

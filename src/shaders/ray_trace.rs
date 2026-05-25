@@ -813,8 +813,8 @@ pub struct GpuTri {
 #[derive(Clone, Debug, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuSdfPrimitive {
     pub center:   [f32; 3],
-    pub kind:     u32,       // 0 = sphere, 1 = box
-    pub half_ext: [f32; 3], // sphere: radius (xyz equal); box: half-extents
+    pub kind:     u32,       // 0 = sphere, 1 = box, 2 = plane
+    pub half_ext: [f32; 3], // sphere: radius; box: half-extents; plane: [offset, _, _]
     pub roughness: f32,
     pub color:    [f32; 3],
     pub metallic: f32,
@@ -1154,6 +1154,8 @@ pub struct SdfCompositor {
     pub pipeline_layout: wgpu::PipelineLayout,
     pub layouts: [wgpu::BindGroupLayout; 4],
     pub bind_group: Option<[wgpu::BindGroup; 4]>,
+    pub time_buf: wgpu::Buffer,
+    pub snake_segs_buf: wgpu::Buffer,
 }
 
 impl SdfCompositor {
@@ -1184,6 +1186,26 @@ impl SdfCompositor {
                     },
                     wgpu::BindGroupLayoutEntry {
                         binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -1242,6 +1264,17 @@ impl SdfCompositor {
                 ],
             }),
         ];
+        let time_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("SDF time uniform"),
+            contents: bytemuck::bytes_of(&0.0f32),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        // 5 snakes × 12 segments × vec4<f32>: CPU-precomputed positions, no sin() on GPU
+        let snake_segs_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("snake segment positions"),
+            contents: bytemuck::cast_slice(&[[0.0f32; 4]; 60]),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("SDF Composite Pipeline Layout"),
             bind_group_layouts: &[&layouts[0], &layouts[1], &layouts[2], &layouts[3]],
@@ -1262,6 +1295,8 @@ impl SdfCompositor {
             pipeline_layout,
             layouts,
             bind_group: None,
+            time_buf,
+            snake_segs_buf,
         }
     }
 
@@ -1323,6 +1358,14 @@ impl SdfCompositor {
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: lights_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.time_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: self.snake_segs_buf.as_entire_binding(),
                     },
                 ],
             }),
