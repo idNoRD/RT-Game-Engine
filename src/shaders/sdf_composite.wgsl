@@ -156,7 +156,44 @@ fn sdf_snake_s4(p: vec3<f32>, prim: SdfPrimitive) -> f32 {
     return d;
 }
 
-// kind 14 — Step 5: phase-delayed secondary motion
+// Solid sphere with radially-growing hair strands that droop under gravity.
+// lp  = point in primitive-local space
+// center = head center in lp space
+// sphere_r = sphere radius
+// Returns: union of solid sphere core and thin hair cylinders clipped to a shell.
+// droop_amount: base gravity strength (2.0 at rest); caller scales it with head velocity
+// so hair visibly reacts when the snake head accelerates up or down.
+fn sdf_hairy_sphere(lp: vec3<f32>, center: vec3<f32>, sphere_r: f32, droop_amount: f32) -> f32 {
+    let p = lp - center;
+    let dist = length(p);
+    let sphere = dist - sphere_r;
+
+    let hair_len = sphere_r * 0.45;
+    let shell = abs(dist - sphere_r - hair_len * 0.5) - hair_len * 0.5;
+
+    // Gravity droop: add to p.y so the angular lookup shifts upward,
+    // which pulls the physical strand position downward (correct gravity direction).
+    let height = max(dist - sphere_r, 0.0);
+    let drooped_p = vec3<f32>(p.x, p.y + height * height * droop_amount, p.z);
+    let drooped_dist = max(length(drooped_p), 1e-5);
+
+    let theta = atan2(drooped_p.z, drooped_p.x);
+    let phi   = acos(clamp(drooped_p.y / drooped_dist, -1.0, 1.0));
+
+    // Wider cells → fewer, more visible strands
+    let cell: f32 = 0.20;
+    let ct = fract(theta / cell) * cell - cell * 0.5;
+    let cp = fract(phi   / cell) * cell - cell * 0.5;
+
+    let strand = (length(vec2<f32>(ct, cp)) - 0.025) * drooped_dist;
+
+    let hair = max(strand, shell);
+    let safe_hair = select(hair, min(hair, cell * drooped_dist * 0.4), shell < 0.0);
+
+    return min(sphere, safe_hair);
+}
+
+// kind 14 — Step 5: phase-delayed secondary motion + hairy head on last segment
 fn sdf_snake_s5(p: vec3<f32>, prim: SdfPrimitive) -> f32 {
     let lp = p - prim.center;
     let r = prim.half_ext.x;
@@ -171,6 +208,13 @@ fn sdf_snake_s5(p: vec3<f32>, prim: SdfPrimitive) -> f32 {
         d = smin(d, sdf_capsule_pts(lp, vec3<f32>(ca.x, ca.y, 0.0), vec3<f32>(cb.x, cb.y, 0.0), r), k);
         ca = cb;
     }
+    // Hairy head: droop reacts to head y-velocity (stored in segs.z by CPU each frame)
+    // head moving up (vy > 0) → inertia pulls hair down → more droop
+    // head moving down (vy < 0) → inertia partially lifts hair → less droop
+    let head_seg = snake_segs[base + 11u];
+    let head_vy = head_seg.z;
+    let droop = max(0.4, 2.0 + head_vy * 0.25);
+    d = smin(d, sdf_hairy_sphere(lp, vec3<f32>(head_seg.x, head_seg.y, 0.0), r * 1.2, droop), k);
     return d;
 }
 

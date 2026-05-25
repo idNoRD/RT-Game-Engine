@@ -878,8 +878,9 @@ impl<'a> State<'a> {
                 segs[24 + i] = [cx, (cx * 0.7 + t).sin() * r * 1.5, 0.0, 0.0];
                 // S4 capsules (same wave)
                 segs[36 + i] = [cx, (cx * 0.7 + t).sin() * r * 1.5, 0.0, 0.0];
-                // S5 phase-delayed secondary motion
-                segs[48 + i] = [cx, (cx * 1.5 + t * 3.0 - i as f32 * 0.1).sin() * r * 1.5, 0.0, 0.0];
+                // S5 phase-delayed secondary motion; .z stores y-velocity for hair droop physics
+                let s5_angle = cx * 1.5 + t * 3.0 - i as f32 * 0.1;
+                segs[48 + i] = [cx, s5_angle.sin() * r * 1.5, s5_angle.cos() * r * 1.5 * 3.0, 0.0];
             }
             self.queue.write_buffer(&self.sdf_compositor.snake_segs_buf, 0, bytemuck::cast_slice(&segs));
             self.current_segs = segs;
@@ -2325,7 +2326,7 @@ async fn main() {
         for (_, event) in glfw::flush_messages(&events) {
             match event {
                 WindowEvent::MouseButton(btn, action, _) => {
-                    if btn == glfw::MouseButton::Button1 && action == glfw::Action::Press {
+                    if btn == glfw::MouseButton::Button2 && action == glfw::Action::Press {
                         let (px, py) = match state.window.get_cursor_mode() {
                             glfw::CursorMode::Disabled => {
                                 let (w, h) = state.window.get_size();
