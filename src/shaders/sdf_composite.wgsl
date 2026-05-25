@@ -310,8 +310,9 @@ fn sdf_sh_vectors(lp: vec3<f32>, seg: vec3<f32>, r: f32, order: u32, t: f32, ph:
     return d;
 }
 
-// kind 15 — SH Fourier Snake: segments with per-segment SH deformation and LOD-based vector spikes.
-// LOD is per segment: approach a segment to unlock higher SH orders and see its Fourier vectors appear.
+// kind 15 — SDF path returns ONLY spike capsules (exact SDF, no Lipschitz penalty).
+// The smooth SH sphere body is handled by direct 1D ray intersection below; the marcher
+// only needs to find the discrete spikes, which are true capsule SDFs.
 fn sdf_snake_sh(p: vec3<f32>, prim: SdfPrimitive) -> f32 {
     let lp = p - prim.center;
     let r  = prim.half_ext.x;
@@ -320,46 +321,87 @@ fn sdf_snake_sh(p: vec3<f32>, prim: SdfPrimitive) -> f32 {
     let b = snake_bound(lp, r);
     if snake_bound_early(b, r) { return b; }
 
-    let base = snake_base(prim.kind);  // kind=15 → base=60
-    let k    = r * 0.55;
+    let base = snake_base(prim.kind);
     var d    = 1e9;
 
     for (var i = 0u; i < 12u; i++) {
-        let c   = snake_segs[base + i].xy;
-        let seg = vec3<f32>(c.x, c.y, 0.0);
-        let ph  = f32(i) * 0.52;
-
-        // Per-segment camera distance → SH order (LOD)
-        let seg_world     = prim.center + seg;
-        let cam_seg_dist  = length(camera.view_pos.xyz - seg_world);
-        let order         = sh_lod_order(cam_seg_dist / max(r, 0.001));
-
-        // SH-deformed sphere SDF with Lipschitz correction scaled by order
-        let rel  = lp - seg;
-        let dist = length(rel);
-        var seg_d: f32;
-        if dist < 1e-6 {
-            seg_d = -r;
-        } else {
-            let dir    = rel / dist;
-            let deform = sh_deform_frac(dir, order, t, ph);
-            let r_eff  = r * max(1.0 + deform, 0.15);
-            // Lipschitz correction: l=1 adds ~2.5×, l=2 ~4×, l=3 ~6× gradient
-            var corr = 1.0;
-            if order >= 1u { corr = 2.5; }
-            if order >= 2u { corr = 4.0; }
-            if order >= 3u { corr = 6.0; }
-            seg_d = (dist - r_eff) / corr;
-        }
-        d = smin(d, seg_d, k);
-
-        // Vector spikes appear as LOD increases (order ≥ 1)
+        let c         = snake_segs[base + i].xy;
+        let seg       = vec3<f32>(c.x, c.y, 0.0);
+        let ph        = f32(i) * 0.52;
+        let seg_world = prim.center + seg;
+        let cam_d     = length(camera.view_pos.xyz - seg_world);
+        let order     = sh_lod_order(cam_d / max(r, 0.001));
         if order >= 1u {
-            let spk = sdf_sh_vectors(lp, seg, r, order, t, ph);
-            d = smin(d, spk, k * 0.25);
+            d = min(d, sdf_sh_vectors(lp, seg, r, order, t, ph));
         }
     }
     return d;
+}
+
+// ---- Direct SH sphere-body intersection (no marching) ----
+
+// Surface equation at point p for one SH segment.
+// f < 0: inside, f > 0: outside, f = 0: on surface.
+fn sh_f_at(p: vec3<f32>, ctr: vec3<f32>, r: f32, order: u32, t_time: f32, ph: f32) -> f32 {
+    let rel  = p - ctr;
+    let dist = length(rel);
+    if dist < 1e-6 { return -r; }
+    let deform = sh_deform_frac(rel / dist, order, t_time, ph);
+    return dist - r * max(1.0 + deform, 0.15);
+}
+
+// 1D root-finding along the ray for one SH segment.
+// Returns t of first surface crossing, or -1.0 if the ray misses.
+fn sh_intersect_seg(
+    ro: vec3<f32>, rd: vec3<f32>,
+    ctr: vec3<f32>, r: f32,
+    order: u32, t_time: f32, ph: f32,
+    t_max: f32,
+) -> f32 {
+    // Analytic bounding sphere (radius 2.5r covers max SH extent)
+    let oc    = ro - ctr;
+    let b_c   = dot(oc, rd);
+    let c_c   = dot(oc, oc) - (r * 2.5) * (r * 2.5);
+    let disc  = b_c * b_c - c_c;
+    if disc < 0.0 { return -1.0; }
+    let sq     = sqrt(disc);
+    let t_near = max(-b_c - sq, 0.01);
+    let t_far  = min(-b_c + sq, t_max);
+    if t_near >= t_far { return -1.0; }
+
+    // Scan 16 uniform steps to bracket a sign change, then bisect 8× to converge
+    let N  = 16u;
+    let dt = (t_far - t_near) / f32(N);
+    var ta = t_near;
+    var fa = sh_f_at(ro + rd * ta, ctr, r, order, t_time, ph);
+
+    for (var i = 1u; i <= N; i++) {
+        let tb = t_near + f32(i) * dt;
+        let fb = sh_f_at(ro + rd * tb, ctr, r, order, t_time, ph);
+        if fa * fb <= 0.0 {
+            var lo = ta; var flo = fa;
+            var hi = tb;
+            for (var j = 0u; j < 8u; j++) {
+                let mid = (lo + hi) * 0.5;
+                let fm  = sh_f_at(ro + rd * mid, ctr, r, order, t_time, ph);
+                if flo * fm <= 0.0 { hi = mid; }
+                else               { lo = mid; flo = fm; }
+            }
+            return (lo + hi) * 0.5;
+        }
+        ta = tb; fa = fb;
+    }
+    return -1.0;
+}
+
+// Surface normal at a SH sphere hit point (numerical gradient of sh_f_at).
+fn sh_seg_normal(hit: vec3<f32>, ctr: vec3<f32>, r: f32, order: u32, t_time: f32, ph: f32) -> vec3<f32> {
+    let e = 0.003;
+    return safe_normalize(vec3<f32>(
+        sh_f_at(hit + vec3<f32>(e,   0.0, 0.0), ctr, r, order, t_time, ph) - sh_f_at(hit - vec3<f32>(e,   0.0, 0.0), ctr, r, order, t_time, ph),
+        sh_f_at(hit + vec3<f32>(0.0, e,   0.0), ctr, r, order, t_time, ph) - sh_f_at(hit - vec3<f32>(0.0, e,   0.0), ctr, r, order, t_time, ph),
+        sh_f_at(hit + vec3<f32>(0.0, 0.0, e  ), ctr, r, order, t_time, ph) - sh_f_at(hit - vec3<f32>(0.0, 0.0, e  ), ctr, r, order, t_time, ph),
+    ));
 }
 
 fn sdf_eval(p: vec3<f32>, prim: SdfPrimitive) -> f32 {
@@ -511,29 +553,74 @@ fn sdf_composite(@builtin(global_invocation_id) id: vec3<u32>) {
 
     if t_max <= 0.0 { return; }
 
-    // Sphere march
+    // --- Direct SH sphere-body intersection (kind=15): 1D bisection per segment.
+    // No Lipschitz penalty, no blind march steps — just bracket + converge on the ray.
+    var t_sh      = t_max;
+    var sh_hit    = false;
+    var sh_prim_i = 0u;
+    var sh_seg_w  = vec3<f32>(0.0);
+    var sh_order  = 0u;
+    var sh_ph     = 0.0;
+    for (var pi = 0u; pi < arrayLength(&sdf_primitives); pi++) {
+        let pri = sdf_primitives[pi];
+        if pri.kind != 15u { continue; }
+        let r    = pri.half_ext.x;
+        let base = snake_base(pri.kind);
+        for (var j = 0u; j < 12u; j++) {
+            let c   = snake_segs[base + j].xy;
+            let sw  = pri.center + vec3<f32>(c.x, c.y, 0.0);
+            let ph  = f32(j) * 0.52;
+            let ord = sh_lod_order(length(camera.view_pos.xyz - sw) / max(r, 0.001));
+            let t_hit = sh_intersect_seg(ray_origin, ray_dir, sw, r, ord, u_time.time, ph, t_sh);
+            if t_hit > 0.0 {
+                t_sh      = t_hit;
+                sh_hit    = true;
+                sh_prim_i = pi;
+                sh_seg_w  = sw;
+                sh_order  = ord;
+                sh_ph     = ph;
+            }
+        }
+    }
+
+    // Sphere march for all other geometry (spikes use exact capsule SDF, so no Lipschitz issue).
+    // Early-exit bound: no need to march past a confirmed SH sphere-body hit.
     var t = 0.01;
-    var hit = false;
-    var hit_pos = vec3<f32>(0.0);
+    var march_hit = false;
+    var hit_pos   = vec3<f32>(0.0);
+    let t_march_max = min(t_max, t_sh);
     for (var step = 0u; step < u_time.max_steps; step++) {
-        if t >= t_max { break; }
+        if t >= t_march_max { break; }
         let p = ray_origin + ray_dir * t;
         let d = scene_sdf(p);
         if d < 0.001 {
-            hit = true;
-            hit_pos = p;
+            march_hit = true;
+            hit_pos   = p;
             break;
         }
         t += max(d, 0.001);
     }
 
-    if !hit { return; }
+    if !march_hit && !sh_hit { return; }
 
-    // scene_closest gives us both the prim index and avoids re-evaluating all primitives for the normal.
-    let closest   = scene_closest(hit_pos);
-    let prim      = sdf_primitives[u32(closest.x)];
-    let normal    = sdf_normal(hit_pos, prim);
-    let color     = shade_sdf(hit_pos, normal, prim);
+    // Shade closest hit
+    var final_pos      = vec3<f32>(0.0);
+    var final_norm     = vec3<f32>(0.0, 1.0, 0.0);
+    var final_prim_idx = 0u;
 
+    if march_hit && (!sh_hit || t < t_sh) {
+        final_pos      = hit_pos;
+        let cl         = scene_closest(hit_pos);
+        final_prim_idx = u32(cl.x);
+        final_norm     = sdf_normal(hit_pos, sdf_primitives[final_prim_idx]);
+    } else {
+        final_pos      = ray_origin + ray_dir * t_sh;
+        final_prim_idx = sh_prim_i;
+        final_norm     = sh_seg_normal(final_pos, sh_seg_w,
+                             sdf_primitives[sh_prim_i].half_ext.x,
+                             sh_order, u_time.time, sh_ph);
+    }
+
+    let color = shade_sdf(final_pos, final_norm, sdf_primitives[final_prim_idx]);
     textureStore(hdr_out, pixel, vec4<f32>(color, 1.0));
 }

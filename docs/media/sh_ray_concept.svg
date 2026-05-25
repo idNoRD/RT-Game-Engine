@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="340" viewBox="0 0 820 340" style="background:#0d1117;font-family:'Courier New',monospace">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0,1 L9,5 L0,9 Z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arr2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+      <path d="M0,1 L9,5 L0,9 Z" fill="#484f58"/>
+    </marker>
+  </defs>
+
+  <!-- Title -->
+  <text x="410" y="26" text-anchor="middle" fill="#e6edf3" font-size="15" font-weight="bold">SH Snake — Direct Ray Intersection (no marching)</text>
+
+  <!-- Bounding sphere (dashed) center=540,175 r=148 -->
+  <circle cx="540" cy="175" r="148" fill="none" stroke="#30363d" stroke-width="1.5" stroke-dasharray="7,4"/>
+  <text x="540" y="18" text-anchor="middle" fill="#484f58" font-size="11">bounding sphere  r×2.5</text>
+
+  <!-- SH-deformed sphere body (bumpy polygon, pre-computed for a 95r base with l=1,2 deformation) -->
+  <!-- Points computed at 24 angles with r(θ) = 95*(1 + 0.15cosθ + 0.07cos2θ) -->
+  <polygon
+    points="
+      645,175  640,200  625,225  603,244  579,255  554,260
+      530,258  508,253  488,243  470,230  456,213  446,192
+      442,175  446,158  456,137  470,110  488, 97  508, 97
+      530, 92  554, 90  579, 95  603,106  625,125  640,150
+    "
+    fill="#161b22" stroke="#f78166" stroke-width="2" stroke-linejoin="round"/>
+  <text x="540" y="272" text-anchor="middle" fill="#f78166" font-size="12">SH surface  f(θ,φ) = r·(1 + Σ c_lm·Y_lm)</text>
+
+  <!-- Camera eye at x=75, y=175 -->
+  <ellipse cx="75" cy="175" rx="22" ry="14" fill="none" stroke="#8b949e" stroke-width="2"/>
+  <circle  cx="75" cy="175" r="6"  fill="#58a6ff"/>
+  <circle  cx="75" cy="175" r="2"  fill="#0d1117"/>
+  <text x="75" y="205" text-anchor="middle" fill="#8b949e" font-size="12">camera</text>
+
+  <!-- Ray line: camera → past sphere -->
+  <line x1="98" y1="175" x2="744" y2="175" stroke="#58a6ff" stroke-width="2" marker-end="url(#arr)"/>
+  <text x="760" y="179" fill="#58a6ff" font-size="12">ray</text>
+
+  <!-- t_near: x=392 (left bounding sphere edge) -->
+  <line x1="392" y1="162" x2="392" y2="188" stroke="#e3b341" stroke-width="2"/>
+  <text x="392" y="152" text-anchor="middle" fill="#e3b341" font-size="11">t_near</text>
+
+  <!-- t_far: x=688 (right bounding sphere edge) -->
+  <line x1="688" y1="162" x2="688" y2="188" stroke="#e3b341" stroke-width="2"/>
+  <text x="688" y="152" text-anchor="middle" fill="#e3b341" font-size="11">t_far</text>
+
+  <!-- t_hit: x=442 (left edge of SH sphere, where ray first crosses surface) -->
+  <circle cx="442" cy="175" r="6" fill="#3fb950"/>
+  <text x="442" y="152" text-anchor="middle" fill="#3fb950" font-size="11">t_hit ✓</text>
+
+  <!-- Scan tick marks (16 steps between t_near=392 and t_far=688, step=18.5px) -->
+  <!-- Steps before sign change: gray.  Steps after: dimmed green -->
+  <!-- Sign change between step 3 (x=447.5) and step 4 — actually let me place them nicely -->
+  <!-- Step 0=392, 1=410.5, 2=429, 3=447.5 ← sign change here, 4=466, ... 16=688 -->
+  <line x1="392" y1="168" x2="392" y2="182" stroke="#484f58" stroke-width="1.5"/>
+  <line x1="410" y1="168" x2="410" y2="182" stroke="#484f58" stroke-width="1.5"/>
+  <line x1="429" y1="168" x2="429" y2="182" stroke="#484f58" stroke-width="1.5"/>
+  <!-- sign change between 429 and 447 — both get a brighter mark -->
+  <line x1="447" y1="165" x2="447" y2="185" stroke="#3fb950" stroke-width="2"/>
+  <line x1="466" y1="168" x2="466" y2="182" stroke="#238636" stroke-width="1.2"/>
+  <line x1="484" y1="168" x2="484" y2="182" stroke="#238636" stroke-width="1.2"/>
+  <line x1="503" y1="168" x2="503" y2="182" stroke="#238636" stroke-width="1.2"/>
+  <line x1="521" y1="168" x2="521" y2="182" stroke="#238636" stroke-width="1.2"/>
+  <line x1="540" y1="168" x2="540" y2="182" stroke="#238636" stroke-width="1.2"/>
+  <line x1="558" y1="168" x2="558" y2="182" stroke="#238636" stroke-width="1.2"/>
+  <line x1="577" y1="168" x2="577" y2="182" stroke="#238636" stroke-width="1.2"/>
+  <line x1="595" y1="168" x2="595" y2="182" stroke="#238636" stroke-width="1.2"/>
+  <line x1="614" y1="168" x2="614" y2="182" stroke="#238636" stroke-width="1.2"/>
+  <line x1="632" y1="168" x2="632" y2="182" stroke="#238636" stroke-width="1.2"/>
+  <line x1="651" y1="168" x2="651" y2="182" stroke="#238636" stroke-width="1.2"/>
+  <line x1="669" y1="168" x2="669" y2="182" stroke="#238636" stroke-width="1.2"/>
+  <line x1="688" y1="168" x2="688" y2="182" stroke="#484f58" stroke-width="1.5"/>
+
+  <!-- Bisect annotation: zoom into the sign-change interval -->
+  <rect x="390" y="195" width="100" height="36" rx="4" fill="none" stroke="#30363d" stroke-width="1" stroke-dasharray="3,2"/>
+  <text x="440" y="210" text-anchor="middle" fill="#8b949e" font-size="10">sign change found</text>
+  <text x="440" y="224" text-anchor="middle" fill="#3fb950" font-size="10">→ bisect 8×</text>
+
+  <!-- Legend / algorithm box -->
+  <rect x="30" y="270" width="340" height="58" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="46" y="288" fill="#8b949e" font-size="11">1.  Analytic bounding-sphere test  →  [t_near, t_far]</text>
+  <text x="46" y="304" fill="#8b949e" font-size="11">2.  Scan 16 steps  →  bracket sign change in f(t)</text>
+  <text x="46" y="320" fill="#8b949e" font-size="11">3.  Bisect 8×   →  converge on t_hit   (~24 evals total)</text>
+
+  <!-- f(t) label -->
+  <text x="600" y="290" fill="#484f58" font-size="11">f(t) = |p(t)–c| – r·(1 + deform(dir(t)))</text>
+  <text x="600" y="308" fill="#484f58" font-size="11">f &lt; 0  inside surface</text>
+  <text x="600" y="324" fill="#484f58" font-size="11">f &gt; 0  outside surface</text>
+</svg>

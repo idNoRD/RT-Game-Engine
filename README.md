@@ -194,7 +194,84 @@ Performance degrades sub-linearly relative to triangle count, indicating effecti
 - Compute-based ray tracing only (no hardware RT such as MetalRT/DXR)
 - The current Ray Tracing is far from optimised
 
-## Attribution
+---
+
+## SH Fourier Snake (kind 15)
+
+The sixth snake in the tutorial is rendered without ray marching.
+Its body is defined by **real spherical harmonics** — a 3-D Fourier decomposition of a sphere's surface.
+As the camera approaches, more Fourier terms are added (higher SH order), and each active term grows a visible **vector spike**.
+
+### How the surface is defined
+
+A plain sphere has a constant radius `r`.  
+An SH-deformed sphere has a radius that varies by direction:
+
+```
+r(θ, φ) = r · (1 + Σ  c_lm(t) · Y_lm(θ, φ))
+              l=0..3
+              m=−l..l
+```
+
+`Y_lm` are the real spherical harmonic basis functions (one per "vector").  
+`c_lm(t)` are time-animated coefficients — they make the surface breathe and morph.  
+The result is an organic, constantly-changing blob shape whose complexity is controlled by how many SH orders are active.
+
+### SH basis functions — the "vectors"
+
+Each `Y_lm` has a characteristic lobe pattern.  
+The spike drawn for that term points along its lobe axis; its length equals `|c_lm(t)|`.
+
+![SH basis vectors](docs/media/sh_basis_vectors.svg)
+
+| Band | Terms | What it adds |
+|------|-------|-------------|
+| l = 0 | 1 | constant (the base sphere) |
+| l = 1 | 3 | elongation / dipole tilt → 3 cardinal spikes |
+| l = 2 | 5 | quadrupole bumps → 5 diagonal spikes |
+| l = 3 | 7 | higher-freq detail → 7 cube-corner spikes |
+
+### LOD — Fourier terms unlock by distance
+
+The SH order used per segment is chosen from the camera-to-segment distance:
+
+```
+dist/r > 40  →  order 0   plain sphere, no spikes
+dist/r > 20  →  order 1   l=1 deformation  + 3 vectors
+dist/r > 10  →  order 2   l=2 deformation  + 8 vectors
+dist/r < 10  →  order 3   l=3 deformation  + 15 vectors
+```
+
+Walking toward any segment reveals its Fourier decomposition spike by spike.
+
+![SH LOD levels](docs/media/sh_lod_levels.svg)
+
+### Why no ray marching?
+
+A plain sphere can be intersected analytically (one quadratic, done).  
+For an SH-deformed sphere, the radius at a point depends on the direction **from** that point, which is the unknown — circular dependency, no closed form.
+
+However, since the ray is `p(t) = origin + t·dir`, the problem collapses to **one scalar equation in one unknown**:
+
+```
+f(t) = |p(t) − c|  −  r · (1 + Σ c_lm · Y_lm(normalize(p(t)−c)))  =  0
+```
+
+This is solved with a 3-step process — no 3-D marching needed at all:
+
+![SH ray intersection](docs/media/sh_ray_concept.svg)
+
+1. **Analytic bounding-sphere test** → get the interval `[t_near, t_far]` where the ray could possibly hit.  If the ray misses the bounding sphere, skip entirely.
+2. **Scan 16 steps** along the interval, evaluating `f(t)` at each → find the first sign change (outside→inside).
+3. **Bisect 8×** within that sub-interval → converge on `t_hit` to sub-millimetre precision.
+
+Total cost: **~24 evaluations of f(t)** per segment hit, versus **~100+ marching steps** that the previous Lipschitz-corrected SDF required (the l=3 deformation needs a ÷6 safety factor that makes every step tiny).
+
+The spike capsules are true SDFs so the marcher finds them efficiently without any correction penalty.
+
+---
+
+
 This project started from the [Learn WGPU](https://sotrh.github.io/learn-wgpu/) tutorial (MIT licensed) as a starting point for wgpu setup and basic rendering. Credit to the Learn WGPU authors.
 
 The codebase has since been substantially reworked and expanded; the ray traced shadows and reflections, PBR/IBL implementation, BVH acceleration, and engine architecture are original work.

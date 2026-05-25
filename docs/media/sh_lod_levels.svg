@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="260" viewBox="0 0 820 260" style="background:#0d1117;font-family:'Courier New',monospace">
+
+  <!-- Title -->
+  <text x="410" y="24" text-anchor="middle" fill="#e6edf3" font-size="14" font-weight="bold">SH LOD — more Fourier terms unlock as camera approaches</text>
+
+  <!-- Camera-distance arrow at bottom -->
+  <line x1="100" y1="248" x2="720" y2="248" stroke="#484f58" stroke-width="1.5"/>
+  <text x="90"  y="252" text-anchor="end"    fill="#8b949e" font-size="11">far</text>
+  <text x="730" y="252" text-anchor="start"  fill="#8b949e" font-size="11">close</text>
+  <!-- arrowheads -->
+  <polygon points="720,244 730,248 720,252" fill="#484f58"/>
+  <polygon points="100,244  90,248 100,252" fill="#484f58"/>
+
+  <!-- =====================  ORDER 0  cx=120  ===================== -->
+  <text x="120" y="46" text-anchor="middle" fill="#58a6ff" font-size="12" font-weight="bold">order  0</text>
+  <text x="120" y="61" text-anchor="middle" fill="#8b949e" font-size="10">l = 0 only</text>
+  <!-- Plain circle -->
+  <circle cx="120" cy="148" r="68" fill="#161b22" stroke="#58a6ff" stroke-width="2"/>
+  <text x="120" y="235" text-anchor="middle" fill="#484f58" font-size="10">smooth sphere</text>
+
+  <!-- =====================  ORDER 1  cx=310  ===================== -->
+  <text x="310" y="46" text-anchor="middle" fill="#79c0ff" font-size="12" font-weight="bold">order  1</text>
+  <text x="310" y="61" text-anchor="middle" fill="#8b949e" font-size="10">+l=1  (3 terms)</text>
+  <!-- Slightly elongated bumpy circle (l=1 stretches along one axis) -->
+  <ellipse cx="310" cy="148" rx="82" ry="62" fill="#161b22" stroke="#79c0ff" stroke-width="2"/>
+  <!-- 3 spikes: +X right, +Y up, +Z (into screen → shown as diagonal) -->
+  <!-- +X spike -->
+  <line x1="392" y1="148" x2="430" y2="148" stroke="#e3b341" stroke-width="2.5"/>
+  <circle cx="430" cy="148" r="4" fill="#e3b341"/>
+  <!-- +Y spike (up) -->
+  <line x1="310" y1="86"  x2="310" y2="51"  stroke="#e3b341" stroke-width="2.5"/>
+  <circle cx="310" cy="51"  r="4" fill="#e3b341"/>
+  <!-- +Z spike (diagonal, represents Z going into screen) -->
+  <line x1="288" y1="128" x2="264" y2="106" stroke="#e3b341" stroke-width="2.5"/>
+  <circle cx="264" cy="106" r="4" fill="#e3b341"/>
+  <text x="310" y="235" text-anchor="middle" fill="#484f58" font-size="10">elongated  +3 vectors</text>
+
+  <!-- =====================  ORDER 2  cx=510  ===================== -->
+  <text x="510" y="46" text-anchor="middle" fill="#f0883e" font-size="12" font-weight="bold">order  2</text>
+  <text x="510" y="61" text-anchor="middle" fill="#8b949e" font-size="10">+l=2  (5 more terms)</text>
+  <!-- Bumpy polygon approximation of l=2 deformed sphere -->
+  <polygon
+    points="
+      578,148  570,171  550,191  524,203  510,207
+      496,203  470,191  450,171  442,148  450,125
+      470,105  496, 93  510, 89  524, 93  550,105
+      570,125
+    "
+    fill="#161b22" stroke="#f0883e" stroke-width="2" stroke-linejoin="round"/>
+  <!-- l=1 spikes (same 3) -->
+  <line x1="578" y1="148" x2="612" y2="148" stroke="#e3b341" stroke-width="2"/>
+  <circle cx="612" cy="148" r="3" fill="#e3b341"/>
+  <line x1="510" y1="89"  x2="510" y2="57"  stroke="#e3b341" stroke-width="2"/>
+  <circle cx="510" cy="57"  r="3" fill="#e3b341"/>
+  <line x1="490" y1="110" x2="468" y2="90"  stroke="#e3b341" stroke-width="2"/>
+  <circle cx="468" cy="90"  r="3" fill="#e3b341"/>
+  <!-- l=2 spikes (5 diagonal directions) -->
+  <line x1="559" y1="108" x2="582" y2="86"  stroke="#f0883e" stroke-width="2"/>
+  <circle cx="582" cy="86"  r="3" fill="#f0883e"/>
+  <line x1="559" y1="188" x2="582" y2="210" stroke="#f0883e" stroke-width="2"/>
+  <circle cx="582" cy="210" r="3" fill="#f0883e"/>
+  <line x1="461" y1="188" x2="438" y2="210" stroke="#f0883e" stroke-width="2"/>
+  <circle cx="438" cy="210" r="3" fill="#f0883e"/>
+  <line x1="461" y1="108" x2="438" y2="86"  stroke="#f0883e" stroke-width="2"/>
+  <circle cx="438" cy="86"  r="3" fill="#f0883e"/>
+  <line x1="510" y1="207" x2="510" y2="232" stroke="#f0883e" stroke-width="2"/>
+  <circle cx="510" cy="232" r="3" fill="#f0883e"/>
+  <text x="510" y="248" text-anchor="middle" fill="#484f58" font-size="10">bumpy  +8 vectors</text>
+
+  <!-- =====================  ORDER 3  cx=700  ===================== -->
+  <text x="700" y="46" text-anchor="middle" fill="#3fb950" font-size="12" font-weight="bold">order  3</text>
+  <text x="700" y="61" text-anchor="middle" fill="#8b949e" font-size="10">+l=3  (7 more terms)</text>
+  <!-- Complex bumpy polygon (l=3 adds higher-freq bumps) -->
+  <polygon
+    points="
+      765,148  760,163  753,178  742,192  728,202  715,208
+      700,210  685,208  672,202  658,192  647,178  640,163
+      637,148  640,133  647,118  658,104  672, 94  685, 88
+      700, 86  715, 88  728, 94  742,104  753,118  760,133
+    "
+    fill="#161b22" stroke="#3fb950" stroke-width="2" stroke-linejoin="round"/>
+  <!-- l=1 spikes -->
+  <line x1="765" y1="148" x2="790" y2="148" stroke="#e3b341" stroke-width="1.5"/>
+  <circle cx="790" cy="148" r="2.5" fill="#e3b341"/>
+  <line x1="700" y1="86"  x2="700" y2="62"  stroke="#e3b341" stroke-width="1.5"/>
+  <circle cx="700" cy="62"  r="2.5" fill="#e3b341"/>
+  <line x1="682" y1="103" x2="664" y2="87"  stroke="#e3b341" stroke-width="1.5"/>
+  <circle cx="664" cy="87"  r="2.5" fill="#e3b341"/>
+  <!-- l=2 spikes -->
+  <line x1="748" y1="107" x2="766" y2="91"  stroke="#f0883e" stroke-width="1.5"/>
+  <circle cx="766" cy="91"  r="2.5" fill="#f0883e"/>
+  <line x1="748" y1="189" x2="766" y2="207" stroke="#f0883e" stroke-width="1.5"/>
+  <circle cx="766" cy="207" r="2.5" fill="#f0883e"/>
+  <line x1="652" y1="189" x2="636" y2="207" stroke="#f0883e" stroke-width="1.5"/>
+  <circle cx="636" cy="207" r="2.5" fill="#f0883e"/>
+  <line x1="652" y1="107" x2="636" y2="91"  stroke="#f0883e" stroke-width="1.5"/>
+  <circle cx="636" cy="91"  r="2.5" fill="#f0883e"/>
+  <line x1="700" y1="210" x2="700" y2="228" stroke="#f0883e" stroke-width="1.5"/>
+  <circle cx="700" cy="228" r="2.5" fill="#f0883e"/>
+  <!-- l=3 spikes (7 cube-corner directions) -->
+  <line x1="758" y1="128" x2="776" y2="113" stroke="#3fb950" stroke-width="1.5"/>
+  <circle cx="776" cy="113" r="2.5" fill="#3fb950"/>
+  <line x1="758" y1="168" x2="776" y2="183" stroke="#3fb950" stroke-width="1.5"/>
+  <circle cx="776" cy="183" r="2.5" fill="#3fb950"/>
+  <line x1="642" y1="128" x2="624" y2="113" stroke="#3fb950" stroke-width="1.5"/>
+  <circle cx="624" cy="113" r="2.5" fill="#3fb950"/>
+  <line x1="642" y1="168" x2="624" y2="183" stroke="#3fb950" stroke-width="1.5"/>
+  <circle cx="624" cy="183" r="2.5" fill="#3fb950"/>
+  <line x1="722" y1="96"  x2="734" y2="78"  stroke="#3fb950" stroke-width="1.5"/>
+  <circle cx="734" cy="78"  r="2.5" fill="#3fb950"/>
+  <line x1="678" y1="96"  x2="666" y2="78"  stroke="#3fb950" stroke-width="1.5"/>
+  <circle cx="666" cy="78"  r="2.5" fill="#3fb950"/>
+  <line x1="700" y1="86"  x2="700" y2="62"  stroke="#3fb950" stroke-width="1.5"/>
+  <!-- note: +Y already drawn for l=1, skip duplicate -->
+  <text x="700" y="248" text-anchor="middle" fill="#484f58" font-size="10">detailed  +15 vectors</text>
+
+  <!-- Vertical separator lines -->
+  <line x1="215" y1="36" x2="215" y2="240" stroke="#21262d" stroke-width="1"/>
+  <line x1="415" y1="36" x2="415" y2="240" stroke="#21262d" stroke-width="1"/>
+  <line x1="615" y1="36" x2="615" y2="240" stroke="#21262d" stroke-width="1"/>
+
+</svg>
