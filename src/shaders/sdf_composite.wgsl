@@ -26,8 +26,8 @@ struct Light {
 @group(0) @binding(1) var<storage, read> sdf_primitives: array<SdfPrimitive>;
 @group(0) @binding(2) var<storage, read> lights: array<Light>;
 struct TimeMeta {
-    time:      f32,
-    max_steps: u32,
+    time:       f32,
+    scan_steps: u32,
 }
 @group(0) @binding(3) var<uniform> u_time: TimeMeta;
 // 5 snakes × 12 segments: (cx, cy, 0, 0) in primitive-local space, computed each frame on CPU
@@ -311,7 +311,7 @@ fn sdf_sh_vectors(lp: vec3<f32>, seg: vec3<f32>, r: f32, order: u32, t: f32, ph:
 }
 
 // kind 15 — SDF path returns ONLY spike capsules (exact SDF, no Lipschitz penalty).
-// The smooth SH sphere body is handled by direct 1D ray intersection below; the marcher
+// The smooth SH sphere body is handled by direct 1D ray intersection below.
 // only needs to find the discrete spikes, which are true capsule SDFs.
 fn sdf_snake_sh(p: vec3<f32>, prim: SdfPrimitive) -> f32 {
     let lp = p - prim.center;
@@ -338,7 +338,7 @@ fn sdf_snake_sh(p: vec3<f32>, prim: SdfPrimitive) -> f32 {
     return d;
 }
 
-// ---- Direct SH sphere-body intersection (no marching) ----
+// ---- Direct SH sphere-body intersection ----
 
 // Surface equation at point p for one SH segment.
 // f < 0: inside, f > 0: outside, f = 0: on surface.
@@ -369,8 +369,8 @@ fn sh_intersect_seg(
     let t_far  = min(-b_c + sq, t_max);
     if t_near >= t_far { return -1.0; }
 
-    // Scan 16 uniform steps to bracket a sign change, then bisect 8× to converge
-    let N  = 16u;
+    // Scan N uniform steps to bracket a sign change, then bisect 8× to converge
+    let N  = max(4u, min(16u, u_time.scan_steps));
     let dt = (t_far - t_near) / f32(N);
     var ta = t_near;
     var fa = sh_f_at(ro + rd * ta, ctr, r, order, t_time, ph);
@@ -404,6 +404,387 @@ fn sh_seg_normal(hit: vec3<f32>, ctr: vec3<f32>, r: f32, order: u32, t_time: f32
     ));
 }
 
+// ---- Analytic ray intersectors ----
+
+fn ray_intersect_sphere(ro: vec3<f32>, rd: vec3<f32>, prim: SdfPrimitive, t_max: f32) -> f32 {
+    let oc   = ro - prim.center;
+    let r    = prim.half_ext.x;
+    let b    = dot(oc, rd);
+    let c    = dot(oc, oc) - r * r;
+    let disc = b * b - c;
+    if disc < 0.0 { return -1.0; }
+    let sq = sqrt(disc);
+    let t0 = -b - sq;
+    let t1 = -b + sq;
+    if t0 > 0.01 && t0 < t_max { return t0; }
+    if t1 > 0.01 && t1 < t_max { return t1; }
+    return -1.0;
+}
+
+fn ray_intersect_plane(ro: vec3<f32>, rd: vec3<f32>, prim: SdfPrimitive, t_max: f32) -> f32 {
+    let n     = safe_normalize(prim.center);
+    let denom = dot(rd, n);
+    if abs(denom) < 1e-6 { return -1.0; }
+    let t = (prim.half_ext.x - dot(ro, n)) / denom;
+    if t > 0.01 && t < t_max { return t; }
+    return -1.0;
+}
+
+fn ray_intersect_box(ro: vec3<f32>, rd: vec3<f32>, prim: SdfPrimitive, t_max: f32) -> f32 {
+    let inv_rd = 1.0 / rd;
+    let lp    = ro - prim.center;
+    let t0    = (-prim.half_ext - lp) * inv_rd;
+    let t1    = ( prim.half_ext - lp) * inv_rd;
+    let tmin3 = min(t0, t1);
+    let tmax3 = max(t0, t1);
+    let t_near = max(max(tmin3.x, tmin3.y), tmin3.z);
+    let t_far  = min(min(tmax3.x, tmax3.y), tmax3.z);
+    if t_far < 0.01 || t_near > t_far { return -1.0; }
+    if t_near > 0.01 && t_near < t_max { return t_near; }
+    return -1.0;
+}
+
+// Analytic ray-capsule intersection (cylinder body + two hemispherical caps).
+fn ray_intersect_capsule(ro: vec3<f32>, rd: vec3<f32>, a: vec3<f32>, b: vec3<f32>, r: f32, t_max: f32) -> f32 {
+    let ba   = b - a;
+    let oa   = ro - a;
+    let baba = dot(ba, ba);
+    let bard = dot(ba, rd);
+    let baoa = dot(ba, oa);
+    let rdoa = dot(rd, oa);
+    let oaoa = dot(oa, oa);
+
+    let aa = baba - bard * bard;
+    let bb = baba * rdoa - baoa * bard;
+    let cc = baba * oaoa - baoa * baoa - r * r * baba;
+
+    var best = -1.0;
+
+    // Cylinder body
+    if abs(aa) > 1e-10 {
+        let h = bb * bb - aa * cc;
+        if h >= 0.0 {
+            let t = (-bb - sqrt(h)) / aa;
+            let y = baoa + t * bard;
+            if y >= 0.0 && y <= baba && t > 0.01 && t < t_max { best = t; }
+        }
+    }
+
+    // Hemisphere cap at A
+    {
+        let bq = dot(rd, oa);
+        let cq = oaoa - r * r;
+        let hq = bq * bq - cq;
+        if hq >= 0.0 {
+            let tq = -bq - sqrt(hq);
+            let yq = baoa + tq * bard;
+            if yq <= 0.0 && tq > 0.01 && tq < t_max && (best < 0.0 || tq < best) { best = tq; }
+        }
+    }
+
+    // Hemisphere cap at B
+    {
+        let ob = ro - b;
+        let bq = dot(rd, ob);
+        let cq = dot(ob, ob) - r * r;
+        let hq = bq * bq - cq;
+        if hq >= 0.0 {
+            let tq = -bq - sqrt(hq);
+            let yq = baoa + tq * bard;
+            if yq >= baba && tq > 0.01 && tq < t_max && (best < 0.0 || tq < best) { best = tq; }
+        }
+    }
+
+    return best;
+}
+
+// 1D scan+bisect using sdf_eval(p(t), prim) as the implicit surface function f(t).
+// Sign change of f marks the surface; no Lipschitz penalty — only the sign matters.
+fn ray_prim_bisect(ro: vec3<f32>, rd: vec3<f32>, prim: SdfPrimitive, bound_r: f32, n_scan: u32, t_max: f32) -> f32 {
+    let oc   = ro - prim.center;
+    let b_c  = dot(oc, rd);
+    let c_c  = dot(oc, oc) - bound_r * bound_r;
+    let disc = b_c * b_c - c_c;
+    if disc < 0.0 { return -1.0; }
+    let sq     = sqrt(disc);
+    let t_near = max(-b_c - sq, 0.01);
+    let t_far  = min(-b_c + sq, t_max);
+    if t_near >= t_far { return -1.0; }
+
+    let n  = max(4u, min(n_scan, u_time.scan_steps));
+    let dt = (t_far - t_near) / f32(n);
+    var ta = t_near;
+    var fa = sdf_eval(ro + rd * ta, prim);
+    for (var i = 1u; i <= n; i++) {
+        let tb = t_near + f32(i) * dt;
+        let fb = sdf_eval(ro + rd * tb, prim);
+        if fa * fb <= 0.0 {
+            var lo = ta; var flo = fa;
+            var hi = tb;
+            for (var j = 0u; j < 8u; j++) {
+                let mid = (lo + hi) * 0.5;
+                let fm  = sdf_eval(ro + rd * mid, prim);
+                if flo * fm <= 0.0 { hi = mid; }
+                else               { lo = mid; flo = fm; }
+            }
+            return (lo + hi) * 0.5;
+        }
+        ta = tb; fa = fb;
+    }
+    return -1.0;
+}
+
+// Analytic intersection for kind 14: 11 capsule body segments + sphere head.
+// No scan steps — body is a capsule chain (like kind 13), head is a plain sphere.
+// Hair effect lives in sdf_normal via sdf_hairy_sphere gradient (bump-map appearance).
+fn ray_intersect_hairy14(ro: vec3<f32>, rd: vec3<f32>, prim: SdfPrimitive, t_max: f32) -> f32 {
+    let r   = prim.half_ext.x;
+    let br  = r * 10.5;
+    let oc0 = ro - prim.center;
+    let bc  = dot(oc0, rd);
+    if bc * bc - (dot(oc0, oc0) - br * br) < 0.0 { return -1.0; }
+
+    let base = snake_base(prim.kind);
+    var best = t_max;
+
+    // Body: 11 capsule segments (segments 0-10)
+    var ca = prim.center + vec3<f32>(snake_segs[base].x, snake_segs[base].y, 0.0);
+    for (var i = 1u; i < 11u; i++) {
+        let cb = prim.center + vec3<f32>(snake_segs[base + i].x, snake_segs[base + i].y, 0.0);
+        let th = ray_intersect_capsule(ro, rd, ca, cb, r, best);
+        if th > 0.0 { best = th; }
+        ca = cb;
+    }
+
+    // Head: sphere at segment 11 (radius 1.2r, same as sdf_hairy_sphere's sphere_r)
+    let head = snake_segs[base + 11u];
+    let hw   = prim.center + vec3<f32>(head.x, head.y, 0.0);
+    let hr   = r * 1.2;
+    let och  = ro - hw;
+    let bh   = dot(och, rd);
+    let dh   = bh * bh - (dot(och, och) - hr * hr);
+    if dh >= 0.0 {
+        let sq = sqrt(dh);
+        let t0 = -bh - sq;
+        let t1 = -bh + sq;
+        if t0 > 0.01 && t0 < best { best = t0; }
+        else if t1 > 0.01 && t1 < best { best = t1; }
+    }
+
+    return select(-1.0, best, best < t_max);
+}
+
+// Analytic intersection for sphere-chain snakes (kinds 10, 11, 12).
+// Hard union of 12 sphere blobs + oriented head capsule for kind 12.
+fn ray_intersect_sphere_chain(ro: vec3<f32>, rd: vec3<f32>, prim: SdfPrimitive, t_max: f32) -> f32 {
+    let r    = prim.half_ext.x;
+    let br   = r * 10.5;
+    let oc0  = ro - prim.center;
+    let bc   = dot(oc0, rd);
+    if bc * bc - (dot(oc0, oc0) - br * br) < 0.0 { return -1.0; }
+
+    let base = snake_base(prim.kind);
+    let n    = select(12u, 11u, prim.kind == 12u);
+    var best = t_max;
+    for (var i = 0u; i < n; i++) {
+        let c  = snake_segs[base + i].xy;
+        let sw = prim.center + vec3<f32>(c.x, c.y, 0.0);
+        let oc = ro - sw;
+        let b2 = dot(oc, rd);
+        let d2 = b2 * b2 - (dot(oc, oc) - r * r);
+        if d2 >= 0.0 {
+            let sq = sqrt(d2);
+            let t0 = -b2 - sq;
+            let t1 = -b2 + sq;
+            if t0 > 0.01 && t0 < best { best = t0; }
+            else if t1 > 0.01 && t1 < best { best = t1; }
+        }
+    }
+    if prim.kind == 12u {
+        let c10 = snake_segs[base + 10u].xy;
+        let c11 = snake_segs[base + 11u].xy;
+        let p10 = prim.center + vec3<f32>(c10.x, c10.y, 0.0);
+        let p11 = prim.center + vec3<f32>(c11.x, c11.y, 0.0);
+        let vel = safe_normalize(p11 - p10);
+        let th  = ray_intersect_capsule(ro, rd, p11, p11 + vel * r * 1.4, r * 0.85, best);
+        if th > 0.0 { best = th; }
+    }
+    return select(-1.0, best, best < t_max);
+}
+
+// Analytic intersection for capsule-chain snake (kind 13).
+fn ray_intersect_capsule_chain(ro: vec3<f32>, rd: vec3<f32>, prim: SdfPrimitive, t_max: f32) -> f32 {
+    let r   = prim.half_ext.x;
+    let br  = r * 10.5;
+    let oc0 = ro - prim.center;
+    let bc  = dot(oc0, rd);
+    if bc * bc - (dot(oc0, oc0) - br * br) < 0.0 { return -1.0; }
+
+    let base = snake_base(prim.kind);
+    var best = t_max;
+    var ca   = prim.center + vec3<f32>(snake_segs[base].x, snake_segs[base].y, 0.0);
+    for (var i = 1u; i < 12u; i++) {
+        let cb = prim.center + vec3<f32>(snake_segs[base + i].x, snake_segs[base + i].y, 0.0);
+        let th = ray_intersect_capsule(ro, rd, ca, cb, r, best);
+        if th > 0.0 { best = th; }
+        ca = cb;
+    }
+    return select(-1.0, best, best < t_max);
+}
+
+// Surface normal for sphere-chain hit (kinds 10, 11, 12): nearest sphere/capsule segment to hit point.
+fn analytic_normal_spherechain(p: vec3<f32>, prim: SdfPrimitive) -> vec3<f32> {
+    let r    = prim.half_ext.x;
+    let base = snake_base(prim.kind);
+    let n    = select(12u, 11u, prim.kind == 12u);
+    var best_d = 1e9;
+    var best_c = prim.center;
+    for (var i = 0u; i < n; i++) {
+        let c  = snake_segs[base + i].xy;
+        let sw = prim.center + vec3<f32>(c.x, c.y, 0.0);
+        let d  = abs(length(p - sw) - r);
+        if d < best_d { best_d = d; best_c = sw; }
+    }
+    if prim.kind == 12u {
+        let c10 = snake_segs[base + 10u].xy;
+        let c11 = snake_segs[base + 11u].xy;
+        let p10 = prim.center + vec3<f32>(c10.x, c10.y, 0.0);
+        let p11 = prim.center + vec3<f32>(c11.x, c11.y, 0.0);
+        let vel = safe_normalize(p11 - p10);
+        let ca  = p11;
+        let cb  = p11 + vel * r * 1.4;
+        let ab  = cb - ca;
+        let t_p = clamp(dot(p - ca, ab) / dot(ab, ab), 0.0, 1.0);
+        let q   = ca + t_p * ab;
+        if abs(length(p - q) - r * 0.85) < best_d {
+            return safe_normalize(p - q);
+        }
+    }
+    return safe_normalize(p - best_c);
+}
+
+// Surface normal for capsule-chain hit (kind 13): nearest capsule segment to hit point.
+fn analytic_normal_capsulechain(p: vec3<f32>, prim: SdfPrimitive) -> vec3<f32> {
+    let r    = prim.half_ext.x;
+    let base = snake_base(prim.kind);
+    var best_d = 1e9;
+    var best_n = vec3<f32>(0.0, 1.0, 0.0);
+    var ca = prim.center + vec3<f32>(snake_segs[base].x, snake_segs[base].y, 0.0);
+    for (var i = 1u; i < 12u; i++) {
+        let cb  = prim.center + vec3<f32>(snake_segs[base + i].x, snake_segs[base + i].y, 0.0);
+        let ab  = cb - ca;
+        let t_p = clamp(dot(p - ca, ab) / dot(ab, ab), 0.0, 1.0);
+        let q   = ca + t_p * ab;
+        let d   = abs(length(p - q) - r);
+        if d < best_d { best_d = d; best_n = safe_normalize(p - q); }
+        ca = cb;
+    }
+    return best_n;
+}
+
+// Analytic capsule intersection for all active SH spike vectors of one segment.
+// Mirrors sdf_sh_vectors coefficients exactly; seg_world is in world space.
+fn ray_sh_spikes_seg(
+    ro: vec3<f32>, rd: vec3<f32>,
+    seg_world: vec3<f32>, r: f32,
+    order: u32, t: f32, ph: f32,
+    t_max: f32,
+) -> f32 {
+    if order < 1u { return -1.0; }
+    let s  = r * 0.60;
+    let cr = r * 0.06;
+    var best = -1.0;
+
+    // l=1 spikes (3 cardinal directions)
+    let len_z = abs(sin(t * 0.80 + ph))       * 0.50 * s;
+    let len_y = abs(sin(t * 1.00 + ph + 1.1)) * 0.38 * s;
+    let len_x = abs(sin(t * 0.70 + ph + 2.3)) * 0.28 * s;
+    var h: f32;
+    let az = vec3<f32>(0.0, 0.0, 1.0);
+    let ay = vec3<f32>(0.0, 1.0, 0.0);
+    let ax = vec3<f32>(1.0, 0.0, 0.0);
+    h = ray_intersect_capsule(ro, rd, seg_world + az * r, seg_world + az * (r + len_z), cr, t_max);
+    if h > 0.01 && (best < 0.0 || h < best) { best = h; }
+    h = ray_intersect_capsule(ro, rd, seg_world + ay * r, seg_world + ay * (r + len_y), cr, t_max);
+    if h > 0.01 && (best < 0.0 || h < best) { best = h; }
+    h = ray_intersect_capsule(ro, rd, seg_world + ax * r, seg_world + ax * (r + len_x), cr, t_max);
+    if h > 0.01 && (best < 0.0 || h < best) { best = h; }
+
+    if order < 2u { return best; }
+
+    // l=2 spikes (5 diagonal directions)
+    let q    = 0.70711;
+    let a20  = vec3<f32>(0.0,  q,   q  );
+    let a21  = vec3<f32>( q,   q,   0.0);
+    let a22  = vec3<f32>( q,  -q,   0.0);
+    let a23  = vec3<f32>( q,  0.0,  q  );
+    let a24  = vec3<f32>(0.0, -q,   q  );
+    let l20  = abs(sin(t * 1.50 + ph))       * 0.24 * s;
+    let l21  = abs(sin(t * 1.80 + ph + 0.7)) * 0.20 * s;
+    let l22  = abs(sin(t * 1.60 + ph + 1.5)) * 0.18 * s;
+    let l23  = abs(sin(t * 2.00 + ph + 2.2)) * 0.17 * s;
+    let l24  = abs(sin(t * 1.70 + ph + 2.9)) * 0.15 * s;
+    h = ray_intersect_capsule(ro, rd, seg_world + a20 * r, seg_world + a20 * (r + l20), cr, t_max);
+    if h > 0.01 && (best < 0.0 || h < best) { best = h; }
+    h = ray_intersect_capsule(ro, rd, seg_world + a21 * r, seg_world + a21 * (r + l21), cr, t_max);
+    if h > 0.01 && (best < 0.0 || h < best) { best = h; }
+    h = ray_intersect_capsule(ro, rd, seg_world + a22 * r, seg_world + a22 * (r + l22), cr, t_max);
+    if h > 0.01 && (best < 0.0 || h < best) { best = h; }
+    h = ray_intersect_capsule(ro, rd, seg_world + a23 * r, seg_world + a23 * (r + l23), cr, t_max);
+    if h > 0.01 && (best < 0.0 || h < best) { best = h; }
+    h = ray_intersect_capsule(ro, rd, seg_world + a24 * r, seg_world + a24 * (r + l24), cr, t_max);
+    if h > 0.01 && (best < 0.0 || h < best) { best = h; }
+
+    if order < 3u { return best; }
+
+    // l=3 spikes (7 cube-corner directions)
+    let c    = 0.57735;
+    let a30  = vec3<f32>( c,  c,  c);
+    let a31  = vec3<f32>( c, -c,  c);
+    let a32  = vec3<f32>(-c,  c,  c);
+    let a33  = vec3<f32>(-c, -c,  c);
+    let a34  = vec3<f32>( c,  c, -c);
+    let a35  = vec3<f32>(-c,  c, -c);
+    let a36  = vec3<f32>( c, -c, -c);
+    let l30  = abs(sin(t * 2.40 + ph))       * 0.13 * s;
+    let l31  = abs(sin(t * 2.70 + ph + 0.4)) * 0.12 * s;
+    let l32  = abs(sin(t * 2.50 + ph + 0.9)) * 0.12 * s;
+    let l33  = abs(sin(t * 2.90 + ph + 1.4)) * 0.11 * s;
+    let l34  = abs(sin(t * 2.60 + ph + 1.9)) * 0.11 * s;
+    let l35  = abs(sin(t * 2.80 + ph + 2.5)) * 0.10 * s;
+    let l36  = abs(sin(t * 3.00 + ph + 3.1)) * 0.09 * s;
+    h = ray_intersect_capsule(ro, rd, seg_world + a30 * r, seg_world + a30 * (r + l30), cr, t_max);
+    if h > 0.01 && (best < 0.0 || h < best) { best = h; }
+    h = ray_intersect_capsule(ro, rd, seg_world + a31 * r, seg_world + a31 * (r + l31), cr, t_max);
+    if h > 0.01 && (best < 0.0 || h < best) { best = h; }
+    h = ray_intersect_capsule(ro, rd, seg_world + a32 * r, seg_world + a32 * (r + l32), cr, t_max);
+    if h > 0.01 && (best < 0.0 || h < best) { best = h; }
+    h = ray_intersect_capsule(ro, rd, seg_world + a33 * r, seg_world + a33 * (r + l33), cr, t_max);
+    if h > 0.01 && (best < 0.0 || h < best) { best = h; }
+    h = ray_intersect_capsule(ro, rd, seg_world + a34 * r, seg_world + a34 * (r + l34), cr, t_max);
+    if h > 0.01 && (best < 0.0 || h < best) { best = h; }
+    h = ray_intersect_capsule(ro, rd, seg_world + a35 * r, seg_world + a35 * (r + l35), cr, t_max);
+    if h > 0.01 && (best < 0.0 || h < best) { best = h; }
+    h = ray_intersect_capsule(ro, rd, seg_world + a36 * r, seg_world + a36 * (r + l36), cr, t_max);
+    if h > 0.01 && (best < 0.0 || h < best) { best = h; }
+
+    return best;
+}
+
+// Dispatcher: analytic or 1D bisection per primitive kind.
+fn ray_intersect_prim(ro: vec3<f32>, rd: vec3<f32>, prim: SdfPrimitive, t_max: f32) -> f32 {
+    let r = prim.half_ext.x;
+    if prim.kind == 0u  { return ray_intersect_sphere(ro, rd, prim, t_max); }
+    if prim.kind == 2u  { return ray_intersect_plane(ro, rd, prim, t_max); }
+    if prim.kind >= 10u && prim.kind <= 12u {
+        return ray_intersect_sphere_chain(ro, rd, prim, t_max);
+    }
+    if prim.kind == 13u || prim.kind == 16u { return ray_intersect_capsule_chain(ro, rd, prim, t_max); }
+    if prim.kind == 14u { return ray_intersect_hairy14(ro, rd, prim, t_max); }
+    if prim.kind == 15u { return -1.0; } // handled by per-segment SH loops in entry point
+    return ray_intersect_box(ro, rd, prim, t_max);
+}
+
 fn sdf_eval(p: vec3<f32>, prim: SdfPrimitive) -> f32 {
     if prim.kind == 0u  { return sdf_sphere(p, prim); }
     if prim.kind == 2u  { return sdf_plane(p, prim); }
@@ -414,25 +795,6 @@ fn sdf_eval(p: vec3<f32>, prim: SdfPrimitive) -> f32 {
     if prim.kind == 14u { return sdf_snake_s5(p, prim); }
     if prim.kind == 15u { return sdf_snake_sh(p, prim); }
     return sdf_box(p, prim);
-}
-
-fn scene_sdf(p: vec3<f32>) -> f32 {
-    var d = 1e9;
-    for (var i = 0u; i < arrayLength(&sdf_primitives); i++) {
-        d = min(d, sdf_eval(p, sdf_primitives[i]));
-    }
-    return d;
-}
-
-// Returns (closest_idx, closest_d) in one pass to avoid a redundant loop at hit time.
-fn scene_closest(p: vec3<f32>) -> vec2<f32> {
-    var best_idx = 0u;
-    var best_d = 1e9;
-    for (var i = 0u; i < arrayLength(&sdf_primitives); i++) {
-        let d = sdf_eval(p, sdf_primitives[i]);
-        if d < best_d { best_d = d; best_idx = i; }
-    }
-    return vec2<f32>(f32(best_idx), best_d);
 }
 
 // Uses only the closest primitive — reduces 6×N_prims evaluations to 6×1.
@@ -553,74 +915,71 @@ fn sdf_composite(@builtin(global_invocation_id) id: vec3<u32>) {
 
     if t_max <= 0.0 { return; }
 
-    // --- Direct SH sphere-body intersection (kind=15): 1D bisection per segment.
-    // No Lipschitz penalty, no blind march steps — just bracket + converge on the ray.
-    var t_sh      = t_max;
-    var sh_hit    = false;
-    var sh_prim_i = 0u;
-    var sh_seg_w  = vec3<f32>(0.0);
-    var sh_order  = 0u;
-    var sh_ph     = 0.0;
+    // Unified intersection: analytic or 1D scan+bisect for every primitive.
+    // kind=15 (SH snake): sphere body via sh_intersect_seg, spikes via ray_intersect_capsule.
+    // All others: ray_intersect_prim dispatcher (analytic sphere/plane/box, bisect for snakes).
+    var best_t          = t_max;
+    var best_prim_i     = 0u;
+    var best_is_sh_body = false;
+    var sh_seg_w        = vec3<f32>(0.0);
+    var sh_order        = 0u;
+    var sh_ph           = 0.0;
+
     for (var pi = 0u; pi < arrayLength(&sdf_primitives); pi++) {
         let pri = sdf_primitives[pi];
-        if pri.kind != 15u { continue; }
-        let r    = pri.half_ext.x;
-        let base = snake_base(pri.kind);
-        for (var j = 0u; j < 12u; j++) {
-            let c   = snake_segs[base + j].xy;
-            let sw  = pri.center + vec3<f32>(c.x, c.y, 0.0);
-            let ph  = f32(j) * 0.52;
-            let ord = sh_lod_order(length(camera.view_pos.xyz - sw) / max(r, 0.001));
-            let t_hit = sh_intersect_seg(ray_origin, ray_dir, sw, r, ord, u_time.time, ph, t_sh);
-            if t_hit > 0.0 {
-                t_sh      = t_hit;
-                sh_hit    = true;
-                sh_prim_i = pi;
-                sh_seg_w  = sw;
-                sh_order  = ord;
-                sh_ph     = ph;
+        if pri.kind == 15u {
+            let r    = pri.half_ext.x;
+            let base = snake_base(pri.kind);
+            for (var j = 0u; j < 12u; j++) {
+                let c   = snake_segs[base + j].xy;
+                let sw  = pri.center + vec3<f32>(c.x, c.y, 0.0);
+                let ph  = f32(j) * 0.52;
+                let ord = sh_lod_order(length(camera.view_pos.xyz - sw) / max(r, 0.001));
+
+                let t_body = sh_intersect_seg(ray_origin, ray_dir, sw, r, ord, u_time.time, ph, best_t);
+                if t_body > 0.0 && t_body < best_t {
+                    best_t          = t_body;
+                    best_prim_i     = pi;
+                    best_is_sh_body = true;
+                    sh_seg_w        = sw;
+                    sh_order        = ord;
+                    sh_ph           = ph;
+                }
+
+                let t_spike = ray_sh_spikes_seg(ray_origin, ray_dir, sw, r, ord, u_time.time, ph, best_t);
+                if t_spike > 0.0 && t_spike < best_t {
+                    best_t          = t_spike;
+                    best_prim_i     = pi;
+                    best_is_sh_body = false;
+                }
+            }
+        } else {
+            let t_hit = ray_intersect_prim(ray_origin, ray_dir, pri, best_t);
+            if t_hit > 0.0 && t_hit < best_t {
+                best_t          = t_hit;
+                best_prim_i     = pi;
+                best_is_sh_body = false;
             }
         }
     }
 
-    // Sphere march for all other geometry (spikes use exact capsule SDF, so no Lipschitz issue).
-    // Early-exit bound: no need to march past a confirmed SH sphere-body hit.
-    var t = 0.01;
-    var march_hit = false;
-    var hit_pos   = vec3<f32>(0.0);
-    let t_march_max = min(t_max, t_sh);
-    for (var step = 0u; step < u_time.max_steps; step++) {
-        if t >= t_march_max { break; }
-        let p = ray_origin + ray_dir * t;
-        let d = scene_sdf(p);
-        if d < 0.001 {
-            march_hit = true;
-            hit_pos   = p;
-            break;
-        }
-        t += max(d, 0.001);
-    }
+    if best_t >= t_max { return; }
 
-    if !march_hit && !sh_hit { return; }
-
-    // Shade closest hit
-    var final_pos      = vec3<f32>(0.0);
-    var final_norm     = vec3<f32>(0.0, 1.0, 0.0);
-    var final_prim_idx = 0u;
-
-    if march_hit && (!sh_hit || t < t_sh) {
-        final_pos      = hit_pos;
-        let cl         = scene_closest(hit_pos);
-        final_prim_idx = u32(cl.x);
-        final_norm     = sdf_normal(hit_pos, sdf_primitives[final_prim_idx]);
+    let final_pos = ray_origin + ray_dir * best_t;
+    var final_norm: vec3<f32>;
+    let hit_kind = sdf_primitives[best_prim_i].kind;
+    if best_is_sh_body {
+        final_norm = sh_seg_normal(final_pos, sh_seg_w,
+                         sdf_primitives[best_prim_i].half_ext.x,
+                         sh_order, u_time.time, sh_ph);
+    } else if hit_kind >= 10u && hit_kind <= 12u {
+        final_norm = analytic_normal_spherechain(final_pos, sdf_primitives[best_prim_i]);
+    } else if hit_kind == 13u || hit_kind == 16u {
+        final_norm = analytic_normal_capsulechain(final_pos, sdf_primitives[best_prim_i]);
     } else {
-        final_pos      = ray_origin + ray_dir * t_sh;
-        final_prim_idx = sh_prim_i;
-        final_norm     = sh_seg_normal(final_pos, sh_seg_w,
-                             sdf_primitives[sh_prim_i].half_ext.x,
-                             sh_order, u_time.time, sh_ph);
+        final_norm = sdf_normal(final_pos, sdf_primitives[best_prim_i]);
     }
 
-    let color = shade_sdf(final_pos, final_norm, sdf_primitives[final_prim_idx]);
+    let color = shade_sdf(final_pos, final_norm, sdf_primitives[best_prim_i]);
     textureStore(hdr_out, pixel, vec4<f32>(color, 1.0));
 }
